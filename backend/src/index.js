@@ -1,5 +1,9 @@
 const ADMIN_NATIONAL_CODE = '6160069306';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const UPDATE_MANIFEST_URLS = [
+  'https://raw.githubusercontent.com/ahmadipcstore-bit/scan-answer/main/update.json',
+  'https://cdn.jsdelivr.net/gh/ahmadipcstore-bit/scan-answer@main/update.json',
+];
 const DEFAULT_SYSTEM_PROMPT =
   'تو یک دستیار آموزشی فارسی‌زبان هستی. متن سؤال استخراج‌شده از سند را بخوان و ' +
   'پاسخ کوتاه، دقیق و کامل بده.';
@@ -35,6 +39,12 @@ export default {
       }
       if (path === 'ask' && request.method === 'POST') {
         return await handleAsk(request, env);
+      }
+      if (path === 'update' && request.method === 'GET') {
+        return await handleUpdate(request);
+      }
+      if (path === 'download' && request.method === 'GET') {
+        return await handleDownload(request);
       }
       if (path.startsWith('admin/')) {
         return await handleAdmin(request, env, path.slice(6));
@@ -486,6 +496,90 @@ async function askModel(env, modelRow, text, timeoutMs = 13_000) {
   const answer = typeof content === 'string' ? content.trim() : '';
   if (!answer) throw new Error('پاسخ خالی از سرویس دریافت شد.');
   return answer;
+}
+
+async function fetchUpdateManifest() {
+  let lastError = null;
+  for (const manifestUrl of UPDATE_MANIFEST_URLS) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await fetch(`${manifestUrl}?ts=${Date.now()}`, {
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': 'PasokhYar-Update-Gateway',
+            'Cache-Control': 'no-cache',
+          },
+          cf: { cacheTtl: 0, cacheEverything: false },
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const manifest = await response.json();
+        const versionCode = Number(manifest && manifest.versionCode);
+        const apkUrl = String((manifest && manifest.apkUrl) || '');
+        if (!Number.isFinite(versionCode) || versionCode <= 0 || !apkUrl.startsWith('https://')) {
+          throw new Error('Invalid update manifest');
+        }
+        return manifest;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+  }
+  throw lastError || new Error('Update manifest unavailable');
+}
+
+async function handleUpdate(request) {
+  try {
+    const manifest = await fetchUpdateManifest();
+    const origin = new URL(request.url).origin;
+    return json(
+      {
+        versionCode: Number(manifest.versionCode),
+        versionName: String(manifest.versionName || manifest.versionCode),
+        apkUrl: `${origin}/api/download?vc=${encodeURIComponent(String(manifest.versionCode))}`,
+        sha256: String(manifest.sha256 || ''),
+        notes: String(manifest.notes || ''),
+      },
+      200
+    );
+  } catch (err) {
+    console.error('Update manifest error:', err && err.message ? err.message : err);
+    return fail('بررسی به‌روزرسانی در حال حاضر ممکن نیست. لطفاً دوباره تلاش کنید.', 502);
+  }
+}
+
+async function handleDownload(request) {
+  try {
+    const manifest = await fetchUpdateManifest();
+    const requested = new URL(request.url).searchParams.get('vc');
+    if (requested && requested !== String(manifest.versionCode)) {
+      return fail('نسخهٔ درخواستی با نسخهٔ فعلی هم‌خوانی ندارد.', 409);
+    }
+    const upstream = await fetch(String(manifest.apkUrl), {
+      redirect: 'follow',
+      headers: {
+        Accept: 'application/octet-stream',
+        'User-Agent': 'PasokhYar-Updater',
+      },
+    });
+    if (!upstream.ok || !upstream.body) {
+      return fail('دریافت فایل به‌روزرسانی از مخزن ناموفق بود.', 502);
+    }
+    const headers = new Headers();
+    headers.set('Content-Type', 'application/vnd.android.package-archive');
+    headers.set(
+      'Content-Disposition',
+      `attachment; filename="PasokhYar-v${String(manifest.versionName || manifest.versionCode)}.apk"`
+    );
+    headers.set('Cache-Control', 'no-store');
+    if (!upstream.headers.get('Content-Encoding')) {
+      const length = upstream.headers.get('Content-Length');
+      if (length) headers.set('Content-Length', length);
+    }
+    return new Response(upstream.body, { status: 200, headers });
+  } catch (err) {
+    console.error('Update download error:', err && err.message ? err.message : err);
+    return fail('دریافت به‌روزرسانی در حال حاضر ممکن نیست. لطفاً دوباره تلاش کنید.', 502);
+  }
 }
 
 async function handleAdmin(request, env, subPath) {

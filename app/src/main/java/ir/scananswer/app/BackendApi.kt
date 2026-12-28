@@ -69,7 +69,7 @@ class ApiException(message: String, val statusCode: Int = 0) : Exception(message
  * credentials live on the server; the device only keeps the short session token.
  */
 object BackendApi {
-    private const val WORKER_HOST = "scan-answer-api.alikhan6076.workers.dev"
+    internal const val WORKER_HOST = "scan-answer-api.alikhan6076.workers.dev"
 
     // On some Iranian networks the DNS answers for workers.dev are unreachable
     // even though Cloudflare's anycast edge accepts the same TLS/SNI host on
@@ -89,7 +89,7 @@ object BackendApi {
         "162.159.139.42"
     )
 
-    private val workerDns = object : Dns {
+    internal val workerDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
             if (hostname == WORKER_HOST) {
                 val preferred = preferredWorkerIps.mapNotNull { ip ->
