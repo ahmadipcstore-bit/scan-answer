@@ -5,8 +5,9 @@ const UPDATE_MANIFEST_URLS = [
   'https://cdn.jsdelivr.net/gh/ahmadipcstore-bit/scan-answer@main/update.json',
 ];
 const DEFAULT_SYSTEM_PROMPT =
-  'تو یک دستیار آموزشی فارسی‌زبان هستی. متن سؤال استخراج‌شده از سند را بخوان و ' +
-  'پاسخ کوتاه، دقیق و کامل بده.';
+  'برات یه سوال میفرستم از حوضه طراحی چهره ، طراحی با نرم افزار، کامپیوتر، فتوشاپ، ایلوستریتور، ورد ، اکسل و هر برنامه اداری و تخصصی طراحی دیگه ، ' +
+  'سوال به صورت چهار گزینه ای هستش اما ممکنه حروف اضافه و غلط املایی زیادی داشته باشه ، سعی کن خودت پیش‌بینی کنی که چه چیزی اشتباه نوشته شده ، ' +
+  'از بین گزینه های موجود، بهترین و منطقی‌ترین جواب رو برگردون ، لازم نیست توضیحی درباره سوال یا جواب بدی ، فقط قالب جوابت اینجوری باشه مثال «گزینه ۴ : لپ تاپ»';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -385,6 +386,7 @@ async function handleAsk(request, env) {
       return fail('هنوز هیچ سرویسی توسط مدیر فعال نشده است. لطفاً با مدیر تماس بگیرید.', 503);
     }
 
+    const systemPrompt = await getSystemPrompt(env);
     let answer = '';
     let lastError = null;
     // The Android client waits at most 30 seconds for any server request, so
@@ -398,7 +400,7 @@ async function handleAsk(request, env) {
         break;
       }
       try {
-        answer = await askModel(env, model, text, Math.min(13_000, remainingMs));
+        answer = await askModel(env, model, text, systemPrompt, Math.min(13_000, remainingMs));
         if (answer) break;
       } catch (err) {
         lastError = err;
@@ -441,19 +443,32 @@ async function handleAsk(request, env) {
   }
 }
 
-async function askModel(env, modelRow, text, timeoutMs = 13_000) {
+async function getSystemPrompt(env) {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT value FROM settings WHERE key = 'system_prompt'"
+    ).first();
+    const stored = String((row && row.value) || '').trim();
+    if (stored) return stored;
+  } catch (err) {
+    // The settings table may not exist yet on older databases.
+  }
+  return DEFAULT_SYSTEM_PROMPT;
+}
+
+async function askModel(env, modelRow, text, prompt, timeoutMs = 13_000) {
   const base = String(modelRow.base_url || '').trim().replace(/\/+$/, '');
   if (!base) throw new Error('آدرس سرویس تنظیم نشده است.');
   const endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
   const modelName = String(modelRow.model || '').trim();
   if (!modelName) throw new Error('شناسهٔ مدل تنظیم نشده است.');
   const apiKey = await decryptSecret(env, modelRow.api_key_enc || '');
-  const prompt = String(modelRow.system_prompt || '').trim() || DEFAULT_SYSTEM_PROMPT;
+  const effectivePrompt = String(prompt || '').trim() || DEFAULT_SYSTEM_PROMPT;
 
   const payload = {
     model: modelName,
     messages: [
-      { role: 'system', content: prompt },
+      { role: 'system', content: effectivePrompt },
       { role: 'user', content: `متن سؤال استخراج‌شده از سند:\n${text.trim()}` },
     ],
     temperature: 0.2,
@@ -660,6 +675,29 @@ async function handleAdmin(request, env, subPath) {
           env.DB.prepare('DELETE FROM users WHERE code = ?').bind(code),
         ]);
         return ok();
+      }
+    }
+
+    if (section === 'settings') {
+      if (parts.length === 1 && method === 'GET') {
+        const systemPrompt = await getSystemPrompt(env);
+        return ok({ systemPrompt });
+      }
+      if (parts.length === 1 && method === 'PUT') {
+        const body = await readJson(request);
+        const systemPrompt = String(body.systemPrompt ?? '').trim();
+        if (systemPrompt.length > 6000) {
+          return fail('پرامپت سیستم بیش از حد طولانی است.', 400);
+        }
+        const effective = systemPrompt || DEFAULT_SYSTEM_PROMPT;
+        const now = Date.now();
+        await env.DB.prepare(
+          "INSERT INTO settings (key, value, updated_at) VALUES ('system_prompt', ?, ?) " +
+            'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+        )
+          .bind(effective, now)
+          .run();
+        return ok({ systemPrompt: effective });
       }
     }
 

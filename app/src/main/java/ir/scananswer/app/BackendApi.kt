@@ -196,6 +196,20 @@ object BackendApi {
         request("DELETE", "/api/admin/users/${encode(code)}", token = token)
     }
 
+    suspend fun adminGetSystemPrompt(token: String): String {
+        val data = request("GET", "/api/admin/settings", token = token)
+        return data.optString("systemPrompt")
+    }
+
+    suspend fun adminSetSystemPrompt(token: String, systemPrompt: String) {
+        request(
+            "PUT",
+            "/api/admin/settings",
+            token = token,
+            body = JSONObject().put("systemPrompt", systemPrompt)
+        )
+    }
+
     suspend fun adminListModels(token: String): List<AiModelConfig> {
         val data = request("GET", "/api/admin/models", token = token)
         return parseArray(data.optJSONArray("models")) { parseModel(it) }
@@ -206,14 +220,12 @@ object BackendApi {
         label: String,
         baseUrl: String,
         apiKey: String,
-        model: String,
-        systemPrompt: String
+        model: String
     ): AiModelConfig {
         val body = JSONObject()
             .put("label", label)
             .put("baseUrl", baseUrl)
             .put("model", model)
-            .put("systemPrompt", systemPrompt)
             .put("enabled", true)
         if (apiKey.isNotBlank()) body.put("apiKey", apiKey)
         val data = request("POST", "/api/admin/models", token = token, body = body)
@@ -227,14 +239,12 @@ object BackendApi {
         baseUrl: String,
         apiKey: String,
         model: String,
-        systemPrompt: String,
         enabled: Boolean
     ): AiModelConfig {
         val body = JSONObject()
             .put("label", label)
             .put("baseUrl", baseUrl)
             .put("model", model)
-            .put("systemPrompt", systemPrompt)
             .put("enabled", enabled)
         // A blank API key leaves the stored server-side key unchanged.
         if (apiKey.isNotBlank()) body.put("apiKey", apiKey)

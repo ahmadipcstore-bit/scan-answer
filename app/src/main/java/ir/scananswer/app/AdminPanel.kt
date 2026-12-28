@@ -61,6 +61,8 @@ fun AdminPanelScreen(
     val scope = rememberCoroutineScope()
     var users by remember { mutableStateOf<List<AppUser>>(emptyList()) }
     var models by remember { mutableStateOf<List<AiModelConfig>>(emptyList()) }
+    var systemPrompt by remember { mutableStateOf("") }
+    var systemPromptDraft by remember { mutableStateOf("") }
     var loadedOnce by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var loadingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
@@ -114,8 +116,11 @@ fun AdminPanelScreen(
         loadingStartedAt = SystemClock.elapsedRealtime()
         try {
             val loadedUsers = BackendApi.adminListUsers(token)
+            val loadedPrompt = BackendApi.adminGetSystemPrompt(token)
             val loadedModels = BackendApi.adminListModels(token)
             users = loadedUsers
+            systemPrompt = loadedPrompt
+            systemPromptDraft = loadedPrompt
             models = loadedModels
             loadedOnce = true
             screenError = null
@@ -335,6 +340,56 @@ fun AdminPanelScreen(
             }
 
             Spacer(Modifier.height(26.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        "پرامپت مشترک همهٔ مدل‌ها",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = AdminInk
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "این پرامپت یک بار تنظیم می‌شود و برای همهٔ مدل‌های فعال استفاده می‌شود؛ نیازی به وارد کردن جداگانه برای هر مدل نیست.",
+                        color = AdminMuted,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = systemPromptDraft,
+                        onValueChange = { systemPromptDraft = it },
+                        label = { Text("متن پرامپت سیستم") },
+                        minLines = 3,
+                        maxLines = 8,
+                        enabled = !busyAction,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = {
+                                runAction {
+                                    BackendApi.adminSetSystemPrompt(token, systemPromptDraft.trim())
+                                    systemPrompt = systemPromptDraft.trim()
+                                }
+                            },
+                            enabled = !busyAction && systemPromptDraft.trim() != systemPrompt
+                        ) {
+                            Text("ذخیرهٔ پرامپت", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(22.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -558,9 +613,9 @@ fun AdminPanelScreen(
         ModelEditDialog(
             initial = null,
             onDismiss = { showAddModel = false },
-            onSave = { label, baseUrl, apiKey, model, prompt ->
+            onSave = { label, baseUrl, apiKey, model ->
                 perform {
-                    BackendApi.adminAddModel(token, label, baseUrl, apiKey, model, prompt)
+                    BackendApi.adminAddModel(token, label, baseUrl, apiKey, model)
                 }
             }
         )
@@ -569,7 +624,7 @@ fun AdminPanelScreen(
         ModelEditDialog(
             initial = target,
             onDismiss = { editingModel = null },
-            onSave = { label, baseUrl, apiKey, model, prompt ->
+            onSave = { label, baseUrl, apiKey, model ->
                 perform {
                     BackendApi.adminUpdateModel(
                         token,
@@ -578,7 +633,6 @@ fun AdminPanelScreen(
                         baseUrl = baseUrl,
                         apiKey = apiKey,
                         model = model,
-                        systemPrompt = prompt,
                         enabled = target.enabled
                     )
                 }
@@ -737,8 +791,7 @@ private fun ModelEditDialog(
         label: String,
         baseUrl: String,
         apiKey: String,
-        model: String,
-        prompt: String
+        model: String
     ) -> String?
 ) {
     val scope = rememberCoroutineScope()
@@ -746,7 +799,6 @@ private fun ModelEditDialog(
     var baseUrl by remember { mutableStateOf(initial?.baseUrl ?: "") }
     var apiKey by remember { mutableStateOf("") }
     var model by remember { mutableStateOf(initial?.model ?: "") }
-    var prompt by remember { mutableStateOf(initial?.systemPrompt ?: "") }
     var error by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
     var savingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
@@ -807,15 +859,6 @@ private fun ModelEditDialog(
                     enabled = !saving,
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedTextField(
-                    value = prompt,
-                    onValueChange = { prompt = it; error = null },
-                    label = { Text("پرامپت سیستم (اختیاری)") },
-                    minLines = 2,
-                    maxLines = 4,
-                    enabled = !saving,
-                    modifier = Modifier.fillMaxWidth()
-                )
                 if (error != null) {
                     Text(
                         error ?: "",
@@ -847,8 +890,7 @@ private fun ModelEditDialog(
                                     label.trim(),
                                     url,
                                     apiKey.trim(),
-                                    model.trim(),
-                                    prompt.trim()
+                                    model.trim()
                                 )
                                 saving = false
                                 if (result != null) error = result else onDismiss()

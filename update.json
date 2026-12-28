@@ -1,7 +1,7 @@
 {
-  "versionCode": 21,
-  "versionName": "0.15.1",
-  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.15.1/ScanAnswer-v0.15.1-release.apk",
-  "sha256": "75aac93156f18ac02272372ae13ffeaf4932d7c747fa4868cb2d45c42c11582c",
-  "notes": "نسخهٔ ۰.۱۵.۱ — رفع مشکل به‌روزرسانی خودکار: بررسی نسخه و دانلود فایل نصبی از طریق سرور Cloudflare انجام می‌شود تا در شبکه‌های ایران پایدار باشد."
+  "versionCode": 22,
+  "versionName": "0.16.0",
+  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.16.0/ScanAnswer-v0.16.0-release.apk",
+  "sha256": "b541512d3abcf7faee585b49ef279056d7c47cb2370e6319c95876d0b11ecc17",
+  "notes": "نسخهٔ ۰.۱۶.۰ — پرامپت سیستم به‌صورت یک پرامپت مشترک برای همهٔ مدل‌ها تنظیم می‌شود و دیگر نیازی به وارد کردن جداگانهٔ آن برای هر مدل نیست."
 }
