@@ -181,14 +181,14 @@ class BinaOcr(context: Context) {
                                 }
                             }
                             if (sha256(temp) != expectedHash) {
-                                throw IllegalStateException("فایل مدل خراب است")
+                                throw IllegalStateException("فایل خواندن متن خراب است")
                             }
                             target.delete()
                             if (temp.renameTo(target)) {
                                 installed = true
                                 break
                             }
-                            lastError = "ذخیره فایل مدل ممکن نشد"
+                            lastError = "ذخیره فایل خواندن متن ممکن نشد"
                         } catch (e: Exception) {
                             lastError = e.message ?: e.javaClass.simpleName
                         } finally {
@@ -197,7 +197,7 @@ class BinaOcr(context: Context) {
                     }
                     if (!installed) {
                         throw IllegalStateException(
-                            "مدل OCR نصب نشد (اتصال به سرور مدل برقرار نشد: ${lastError ?: "خطای شبکه"})"
+                            "ابزار خواندن متن نصب نشد (اتصال به سرور دانلود برقرار نشد: ${lastError ?: "خطای شبکه"})"
                         )
                     }
                 }

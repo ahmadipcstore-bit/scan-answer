@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.Lightbulb
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
@@ -87,13 +88,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
@@ -105,6 +106,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 
 private val Teal = Color(0xFF0AA6A6)
@@ -150,66 +152,26 @@ private val BouncySlideSpring = spring<IntOffset>(
     stiffness = 240f
 )
 
-/**
- * Backend backed by the persistent [AppStore].
- * Admin (6160069306) has unlimited quota. The OCR text is sent to the enabled
- * AI models in order; there is no demo/mock answer anymore.
- */
-private class BackendServer(private val store: AppStore) {
+private fun sessionToJson(session: Session): String = JSONObject()
+    .put("nationalCode", session.nationalCode)
+    .put("quotaTotal", session.quotaTotal)
+    .put("quotaRemaining", session.quotaRemaining)
+    .put("isAdmin", session.isAdmin)
+    .toString()
 
-    suspend fun login(nationalCode: String): Session {
-        if (nationalCode == ADMIN_NATIONAL_CODE) {
-            return Session(
-                nationalCode = nationalCode,
-                quotaTotal = -1,
-                quotaRemaining = -1,
-                isAdmin = true
-            )
-        }
-        val user = store.findUser(nationalCode)
-            ?: throw IllegalArgumentException("این کد ملی در سیستم ثبت نشده است.")
-        return Session(
-            nationalCode = nationalCode,
-            quotaTotal = user.quotaTotal,
-            quotaRemaining = user.remaining
+private fun sessionFromJson(raw: String?): Session? {
+    if (raw.isNullOrBlank()) return null
+    return try {
+        val o = JSONObject(raw)
+        val code = o.optString("nationalCode")
+        if (code.isBlank()) null else Session(
+            nationalCode = code,
+            quotaTotal = o.optInt("quotaTotal", 0),
+            quotaRemaining = o.optInt("quotaRemaining", 0),
+            isAdmin = o.optBoolean("isAdmin", false)
         )
-    }
-
-    suspend fun submitQuestion(nationalCode: String, ocrText: String): Pair<String, Int> {
-        val isAdmin = nationalCode == ADMIN_NATIONAL_CODE
-        if (!isAdmin) {
-            val user = store.findUser(nationalCode)
-                ?: throw IllegalArgumentException("کاربر پیدا نشد. دوباره وارد شوید.")
-            if (user.remaining <= 0) {
-                throw IllegalStateException("سهمیه شما تمام شده است.")
-            }
-        }
-
-        val enabledModels = store.enabledAiModels()
-        if (enabledModels.isEmpty()) {
-            throw IllegalStateException(
-                "هنوز هیچ مدل هوش مصنوعی فعالی تعیین نشده است. لطفاً از مدیر سیستم بخواهید مدل را فعال کند."
-            )
-        }
-        var lastError: Exception? = null
-        var result: String? = null
-        // Try enabled models in admin-defined order; fall back on quota
-        // exhaustion (e.g. HTTP 429/402) or any other error.
-        for (model in enabledModels) {
-            try {
-                result = askAiModel(model, ocrText)
-                break
-            } catch (e: Exception) {
-                lastError = e
-            }
-        }
-        val answer: String = result ?: throw IllegalStateException(
-            "هیچ‌کدام از مدل‌های هوش مصنوعی فعال پاسخ ندادند. " +
-                "آخرین خطا: ${lastError?.message ?: "نامشخص"}"
-        )
-
-        val remaining = if (isAdmin) -1 else store.consumeQuestion(nationalCode)
-        return answer to remaining
+    } catch (_: Exception) {
+        null
     }
 }
 
@@ -221,8 +183,17 @@ private fun ScanAnswerApp() {
     val prefs = remember {
         context.applicationContext.getSharedPreferences("scan_answer_prefs", Context.MODE_PRIVATE)
     }
-    val store = remember { AppStore(context) }
-    val backend = remember { BackendServer(store) }
+    remember {
+        // Remove local data saved by older app versions, including AI API keys.
+        // The new version keeps users, quotas and model credentials only on the server.
+        prefs.edit()
+            .remove("users_json")
+            .remove("ai_models_json")
+            .remove("active_ai_model_id")
+            .remove("session_code")
+            .apply()
+        true
+    }
     var binaOcr by remember { mutableStateOf<BinaOcr?>(null) }
 
     var busyText by remember { mutableStateOf<String?>(null) }
@@ -316,20 +287,50 @@ private fun ScanAnswerApp() {
         return
     }
 
-    fun persistSession(value: Session?) {
+    val savedSession = remember { sessionFromJson(prefs.getString("session_json", null)) }
+    val savedToken = remember { prefs.getString("session_token", null) }
+    val hasSavedAuth = !savedToken.isNullOrBlank() && savedSession != null
+
+    var authToken by remember { mutableStateOf(if (hasSavedAuth) savedToken else null) }
+    var session by remember { mutableStateOf(if (hasSavedAuth) savedSession else null) }
+    var screen by remember { mutableStateOf(if (hasSavedAuth) Screen.Home else Screen.Login) }
+    var previewUri by remember { mutableStateOf<Uri?>(null) }
+    var answer by remember { mutableStateOf<String?>(null) }
+    var sending by remember { mutableStateOf(false) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+    var capturedUri by remember { mutableStateOf<Uri?>(null) }
+
+    fun saveAuth(token: String?, value: Session?) {
         val editor = prefs.edit()
-        if (value == null) {
-            editor.remove("session_code")
+        if (token.isNullOrBlank() || value == null) {
+            editor.remove("session_token").remove("session_json")
         } else {
-            editor.putString("session_code", value.nationalCode)
+            editor.putString("session_token", token)
+            editor.putString("session_json", sessionToJson(value))
         }
         editor.apply()
+    }
+
+    fun setAuth(token: String?, value: Session?) {
+        authToken = token
+        session = value
+        saveAuth(token, value)
+    }
+
+    fun endSession(message: String?) {
+        setAuth(null, null)
+        previewUri = null
+        answer = null
+        capturedUri = null
+        sending = false
+        errorText = message
+        screen = Screen.Login
     }
 
     suspend fun runLocalOcr(uri: Uri): BinaOcr.OcrResult {
         if (!BinaOcr.modelsReady(context)) {
             BinaOcr.ensureModels(context) { percent ->
-                busyText = "در حال آماده‌سازی مدل OCR روی گوشی… ٪$percent"
+                busyText = "در حال آماده‌سازی خواندن متن روی گوشی… ٪$percent"
             }
             busyText = null
         }
@@ -338,19 +339,19 @@ private fun ScanAnswerApp() {
         return ocr.read(uri)
     }
 
-    val initialSession = remember {
-        val savedCode = prefs.getString("session_code", null)
-        if (savedCode.isNullOrBlank()) null else store.sessionFor(savedCode)
+    // Refresh quota / validate the saved session whenever the user reaches Home.
+    LaunchedEffect(screen) {
+        if (screen != Screen.Home) return@LaunchedEffect
+        val token = authToken ?: return@LaunchedEffect
+        try {
+            val fresh = BackendApi.me(token)
+            if (authToken == token) setAuth(token, fresh)
+        } catch (e: ApiException) {
+            if (e.statusCode == 401 && authToken == token) {
+                endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
+            }
+        }
     }
-    var screen by remember {
-        mutableStateOf(if (initialSession == null) Screen.Login else Screen.Home)
-    }
-    var session by remember { mutableStateOf(initialSession) }
-    var previewUri by remember { mutableStateOf<Uri?>(null) }
-    var answer by remember { mutableStateOf<String?>(null) }
-    var sending by remember { mutableStateOf(false) }
-    var errorText by remember { mutableStateOf<String?>(null) }
-    var capturedUri by remember { mutableStateOf<Uri?>(null) }
 
     fun openCamera() {
         val current = session
@@ -407,17 +408,18 @@ private fun ScanAnswerApp() {
         when (screen) {
             Screen.Login -> LoginScreen(
                 errorText = errorText,
-                onLogin = { nationalCode ->
-                    if (nationalCode.length != 10) {
-                        errorText = "کد ملی باید ۱۰ رقم باشد."
-                    } else {
-                        scope.launch {
+                onLogin = { nationalCode, pin ->
+                    when {
+                        nationalCode.length != 10 ->
+                            errorText = "کد ملی باید ۱۰ رقم باشد."
+                        nationalCode == ADMIN_NATIONAL_CODE && pin.isNullOrBlank() ->
+                            errorText = "رمز مدیر را وارد کنید."
+                        else -> scope.launch {
                             busyText = "در حال بررسی کد ملی و سهمیه…"
                             errorText = null
                             try {
-                                val newSession = backend.login(nationalCode)
-                                session = newSession
-                                persistSession(newSession)
+                                val (token, newSession) = BackendApi.login(nationalCode, pin)
+                                setAuth(token, newSession)
                                 screen = Screen.Home
                             } catch (e: Exception) {
                                 errorText = e.message ?: "خطایی رخ داد."
@@ -440,12 +442,16 @@ private fun ScanAnswerApp() {
                         onScan = { openCamera() },
                         onAdmin = { screen = Screen.Admin },
                         onLogout = {
-                            session = null
-                            persistSession(null)
-                            previewUri = null
-                            answer = null
-                            errorText = null
-                            screen = Screen.Login
+                            val oldToken = authToken
+                            endSession(null)
+                            if (oldToken != null) {
+                                scope.launch {
+                                    try {
+                                        BackendApi.logout(oldToken)
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
                         }
                     )
                 }
@@ -514,22 +520,49 @@ private fun ScanAnswerApp() {
                             },
                             onSend = { ocrText ->
                                 if (!sending) {
-                                    scope.launch {
-                                        sending = true
-                                        busyText = "در حال ارسال سند و دریافت پاسخ…"
-                                        errorText = null
-                                        try {
-                                            val (serverAnswer, remaining) =
-                                                backend.submitQuestion(current.nationalCode, ocrText)
-                                            answer = serverAnswer
-                                            val updated = current.copy(quotaRemaining = remaining)
-                                            session = updated
-                                            persistSession(updated)
-                                        } catch (e: Exception) {
-                                            errorText = e.message ?: "ارسال ناموفق بود."
-                                        } finally {
-                                            sending = false
-                                            busyText = null
+                                    val token = authToken
+                                    if (token == null) {
+                                        endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
+                                    } else {
+                                        scope.launch {
+                                            sending = true
+                                            busyText = "در حال ارسال سند و دریافت پاسخ…"
+                                            errorText = null
+                                            try {
+                                                val result = BackendApi.ask(token, ocrText)
+                                                if (authToken == token) {
+                                                    answer = result.answer
+                                                    val updated = current.copy(
+                                                        quotaRemaining = result.quotaRemaining
+                                                    )
+                                                    session = updated
+                                                    saveAuth(token, updated)
+                                                }
+                                            } catch (e: ApiException) {
+                                                when {
+                                                    e.statusCode == 401 -> {
+                                                        if (authToken == token) {
+                                                            endSession(
+                                                                "نشست شما منقضی شده است. لطفاً دوباره وارد شوید."
+                                                            )
+                                                        }
+                                                    }
+                                                    e.statusCode == 403 && !current.isAdmin -> {
+                                                        if (authToken == token) {
+                                                            val updated = current.copy(quotaRemaining = 0)
+                                                            session = updated
+                                                            saveAuth(token, updated)
+                                                        }
+                                                        errorText = e.message ?: "سهمیه شما تمام شده است."
+                                                    }
+                                                    else -> errorText = e.message ?: "ارسال ناموفق بود."
+                                                }
+                                            } catch (e: Exception) {
+                                                errorText = e.message ?: "ارسال ناموفق بود."
+                                            } finally {
+                                                sending = false
+                                                busyText = null
+                                            }
                                         }
                                     }
                                 }
@@ -556,7 +589,10 @@ private fun ScanAnswerApp() {
                     screen = Screen.Home
                 } else {
                     AdminPanelScreen(
-                        store = store,
+                        token = authToken.orEmpty(),
+                        onAuthExpired = {
+                            endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
+                        },
                         onBack = {
                             errorText = null
                             screen = Screen.Home
@@ -595,9 +631,11 @@ private fun ScanAnswerApp() {
 @Composable
 private fun LoginScreen(
     errorText: String?,
-    onLogin: (String) -> Unit
+    onLogin: (nationalCode: String, pin: String?) -> Unit
 ) {
     var nationalCode by remember { mutableStateOf("") }
+    var pin by remember { mutableStateOf("") }
+    val isAdminCode = nationalCode == ADMIN_NATIONAL_CODE
 
     Column(
         modifier = Modifier
@@ -653,6 +691,32 @@ private fun LoginScreen(
             shape = RoundedCornerShape(16.dp)
         )
 
+        if (isAdminCode) {
+            Spacer(Modifier.height(18.dp))
+            Text(
+                "رمز مدیر",
+                color = Muted,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = pin,
+                onValueChange = { value ->
+                    pin = value.filter { it.isDigit() }.take(16)
+                },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                placeholder = { Text("رمز مدیر را وارد کنید") },
+                leadingIcon = {
+                    Icon(Icons.Filled.Lock, contentDescription = null, tint = Muted)
+                },
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                shape = RoundedCornerShape(16.dp)
+            )
+        }
+
         if (errorText != null) {
             Spacer(Modifier.height(12.dp))
             Text(
@@ -664,7 +728,9 @@ private fun LoginScreen(
         }
 
         Spacer(Modifier.height(22.dp))
-        GradientButton(text = "بررسی و ورود") { onLogin(nationalCode) }
+        GradientButton(text = "بررسی و ورود") {
+            onLogin(nationalCode, if (isAdminCode) pin else null)
+        }
 
         Spacer(Modifier.height(28.dp))
         Text(
@@ -702,7 +768,7 @@ private fun HomeScreen(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                if (session.isAdmin) "حساب ادمین" else "سهمیه شما",
+                if (session.isAdmin) "حساب مدیر" else "سهمیه شما",
                 fontSize = 30.sp,
                 fontWeight = FontWeight.ExtraBold,
                 color = Ink
@@ -780,7 +846,7 @@ private fun HomeScreen(
                                 fontSize = 18.sp
                             )
                             Text(
-                                "کاربران، سهمیه و مدل هوش مصنوعی",
+                                "کاربران، سهمیه و مدل‌های پاسخ‌گویی",
                                 color = Muted,
                                 fontSize = 13.sp
                             )

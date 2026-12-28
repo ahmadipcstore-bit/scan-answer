@@ -20,8 +20,8 @@ android {
         applicationId = "ir.scananswer.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 18
-        versionName = "0.13.0"
+        versionCode = 19
+        versionName = "0.14.0"
         ndk {
             // Keep the APK smaller; modern phones (incl. Galaxy S24 FE) are arm64.
             abiFilters += "arm64-v8a"
@@ -94,4 +94,7 @@ dependencies {
 
     // Bina 0.4 Microscopy (Reza2kn, CC BY-NC 4.0): local Persian OCR via ONNX models in assets.
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+
+    // HTTP client with custom DNS fallback for the Cloudflare Worker backend.
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }
