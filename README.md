@@ -26,7 +26,7 @@
 {
   "versionCode": 19,
   "versionName": "0.14.0",
-  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.14.0/ScanAnswer-v0.14.0.apk",
+  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.14.0/ScanAnswer-v0.14.0-release.apk",
   "sha256": "...",
   "notes": "..."
 }
