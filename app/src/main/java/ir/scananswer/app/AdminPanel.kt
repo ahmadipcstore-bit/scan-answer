@@ -1,7 +1,9 @@
 package ir.scananswer.app
 
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -61,9 +63,12 @@ fun AdminPanelScreen(
     var models by remember { mutableStateOf<List<AiModelConfig>>(emptyList()) }
     var loadedOnce by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
+    var loadingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
     var busyAction by remember { mutableStateOf(false) }
+    var busyActionStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
     var screenError by remember { mutableStateOf<String?>(null) }
     var reloadKey by remember { mutableStateOf(0) }
+    var timeoutPrompt by remember { mutableStateOf<TimeoutPrompt?>(null) }
 
     var showAddUser by remember { mutableStateOf(false) }
     var editingUser by remember { mutableStateOf<AppUser?>(null) }
@@ -90,15 +95,23 @@ fun AdminPanelScreen(
         if (busyAction) return
         scope.launch {
             busyAction = true
+            busyActionStartedAt = SystemClock.elapsedRealtime()
+            timeoutPrompt = null
             screenError = null
             val error = perform(block)
-            if (error != null) screenError = error
             busyAction = false
+            if (error != null) {
+                screenError = error
+                if (error == LOW_INTERNET_MESSAGE) {
+                    timeoutPrompt = TimeoutPrompt(retry = { runAction(block) })
+                }
+            }
         }
     }
 
     LaunchedEffect(reloadKey) {
         loading = true
+        loadingStartedAt = SystemClock.elapsedRealtime()
         try {
             val loadedUsers = BackendApi.adminListUsers(token)
             val loadedModels = BackendApi.adminListModels(token)
@@ -109,6 +122,9 @@ fun AdminPanelScreen(
         } catch (e: ApiException) {
             if (e.statusCode == 401) {
                 onAuthExpired()
+            } else if (e.statusCode == 408) {
+                screenError = LOW_INTERNET_MESSAGE
+                timeoutPrompt = TimeoutPrompt(retry = { reloadKey += 1 })
             } else {
                 screenError = e.message ?: "دریافت اطلاعات ناموفق بود."
             }
@@ -119,13 +135,14 @@ fun AdminPanelScreen(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(AdminBg)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp, vertical = 14.dp)
-    ) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(AdminBg)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 14.dp)
+        ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
@@ -217,23 +234,32 @@ fun AdminPanelScreen(
                 colors = CardDefaults.cardColors(containerColor = Color.White),
                 elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        .padding(18.dp)
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(22.dp),
-                        color = AdminTeal,
-                        strokeWidth = 2.dp
-                    )
-                    Text(
-                        if (loading) "در حال دریافت اطلاعات از سرور…" else "اطلاعات از سرور دریافت نشد.",
-                        color = AdminMuted,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        if (loading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                color = AdminTeal,
+                                strokeWidth = 2.dp
+                            )
+                        }
+                        Text(
+                            if (loading) "در حال دریافت اطلاعات از سرور…" else "اطلاعات از سرور دریافت نشد.",
+                            color = AdminMuted,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    if (loading) {
+                        Spacer(Modifier.height(12.dp))
+                        ServerWaitTimerLine(startedAt = loadingStartedAt)
+                    }
                 }
             }
         } else {
@@ -469,7 +495,22 @@ fun AdminPanelScreen(
         ) {
             Text("بازگشت به صفحه سهمیه", color = AdminInk, fontWeight = FontWeight.Bold)
         }
-        Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(18.dp))
+        }
+
+        ServerBusyOverlay(
+            info = if (busyAction) {
+                BusyInfo("در حال ارسال درخواست به سرور…", busyActionStartedAt)
+            } else {
+                null
+            }
+        )
+        timeoutPrompt?.let { prompt ->
+            TimeoutWarningDialog(
+                prompt = prompt,
+                onDismiss = { timeoutPrompt = null }
+            )
+        }
     }
 
     if (showAddUser) {
@@ -571,6 +612,7 @@ private fun UserEditDialog(
     var remainingText by remember { mutableStateOf((initial?.remaining ?: 10).toString()) }
     var error by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
+    var savingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
 
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
@@ -642,6 +684,9 @@ private fun UserEditDialog(
                         fontSize = 13.sp
                     )
                 }
+                if (saving) {
+                    ServerWaitTimerLine(startedAt = savingStartedAt)
+                }
             }
         },
         confirmButton = {
@@ -658,6 +703,7 @@ private fun UserEditDialog(
                         else -> {
                             scope.launch {
                                 saving = true
+                                savingStartedAt = SystemClock.elapsedRealtime()
                                 val result = onSave(code, name.trim(), total, remaining)
                                 saving = false
                                 if (result != null) error = result else onDismiss()
@@ -703,6 +749,7 @@ private fun ModelEditDialog(
     var prompt by remember { mutableStateOf(initial?.systemPrompt ?: "") }
     var error by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
+    var savingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
 
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
@@ -777,6 +824,9 @@ private fun ModelEditDialog(
                         fontSize = 13.sp
                     )
                 }
+                if (saving) {
+                    ServerWaitTimerLine(startedAt = savingStartedAt)
+                }
             }
         },
         confirmButton = {
@@ -792,6 +842,7 @@ private fun ModelEditDialog(
                         else -> {
                             scope.launch {
                                 saving = true
+                                savingStartedAt = SystemClock.elapsedRealtime()
                                 val result = onSave(
                                     label.trim(),
                                     url,
@@ -832,6 +883,7 @@ private fun ConfirmDeleteDialog(
 ) {
     val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf(false) }
+    var savingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
     var error by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
@@ -849,6 +901,10 @@ private fun ConfirmDeleteDialog(
                         fontSize = 13.sp
                     )
                 }
+                if (saving) {
+                    Spacer(Modifier.height(10.dp))
+                    ServerWaitTimerLine(startedAt = savingStartedAt)
+                }
             }
         },
         confirmButton = {
@@ -857,6 +913,7 @@ private fun ConfirmDeleteDialog(
                 onClick = {
                     scope.launch {
                         saving = true
+                        savingStartedAt = SystemClock.elapsedRealtime()
                         val result = onConfirm()
                         saving = false
                         if (result != null) error = result else onDismiss()

@@ -26,6 +26,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -45,14 +46,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DocumentScanner
-import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
@@ -91,6 +91,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -154,6 +156,7 @@ private val BouncySlideSpring = spring<IntOffset>(
 
 private fun sessionToJson(session: Session): String = JSONObject()
     .put("nationalCode", session.nationalCode)
+    .put("name", session.name)
     .put("quotaTotal", session.quotaTotal)
     .put("quotaRemaining", session.quotaRemaining)
     .put("isAdmin", session.isAdmin)
@@ -166,6 +169,7 @@ private fun sessionFromJson(raw: String?): Session? {
         val code = o.optString("nationalCode")
         if (code.isBlank()) null else Session(
             nationalCode = code,
+            name = o.optString("name"),
             quotaTotal = o.optInt("quotaTotal", 0),
             quotaRemaining = o.optInt("quotaRemaining", 0),
             isAdmin = o.optBoolean("isAdmin", false)
@@ -196,7 +200,8 @@ private fun ScanAnswerApp() {
     }
     var binaOcr by remember { mutableStateOf<BinaOcr?>(null) }
 
-    var busyText by remember { mutableStateOf<String?>(null) }
+    var busyInfo by remember { mutableStateOf<BusyInfo?>(null) }
+    var timeoutPrompt by remember { mutableStateOf<TimeoutPrompt?>(null) }
 
     var updateState by remember { mutableStateOf<UpdateState>(UpdateState.Checking) }
     var updateRetry by remember { mutableStateOf(0) }
@@ -330,13 +335,90 @@ private fun ScanAnswerApp() {
     suspend fun runLocalOcr(uri: Uri): BinaOcr.OcrResult {
         if (!BinaOcr.modelsReady(context)) {
             BinaOcr.ensureModels(context) { percent ->
-                busyText = "در حال آماده‌سازی خواندن متن روی گوشی… ٪$percent"
+                busyInfo = BusyInfo(
+                    message = "در حال آماده‌سازی خواندن متن روی گوشی… ٪$percent",
+                    showTimer = false
+                )
             }
-            busyText = null
+            busyInfo = null
         }
         val ocr = binaOcr ?: withContext(Dispatchers.IO) { BinaOcr(context) }
             .also { binaOcr = it }
         return ocr.read(uri)
+    }
+
+    fun attemptLogin(nationalCode: String, pin: String?) {
+        scope.launch {
+            busyInfo = BusyInfo("در حال بررسی کد ملی و سهمیه…")
+            timeoutPrompt = null
+            errorText = null
+            try {
+                val (token, newSession) = BackendApi.login(nationalCode, pin)
+                setAuth(token, newSession)
+                screen = Screen.Home
+            } catch (e: ApiException) {
+                if (e.statusCode == 408) {
+                    errorText = LOW_INTERNET_MESSAGE
+                    timeoutPrompt = TimeoutPrompt(retry = { attemptLogin(nationalCode, pin) })
+                } else {
+                    errorText = e.message ?: "خطایی رخ داد."
+                }
+            } catch (e: Exception) {
+                errorText = e.message ?: "خطایی رخ داد."
+            } finally {
+                busyInfo = null
+            }
+        }
+    }
+
+    fun attemptAsk(token: String, text: String) {
+        scope.launch {
+            sending = true
+            busyInfo = BusyInfo("در حال ارسال سؤال و دریافت پاسخ از سرور…")
+            timeoutPrompt = null
+            errorText = null
+            try {
+                val result = BackendApi.ask(token, text)
+                if (authToken == token) {
+                    answer = result.answer
+                    session?.let { existing ->
+                        val updated = existing.copy(quotaRemaining = result.quotaRemaining)
+                        session = updated
+                        saveAuth(token, updated)
+                    }
+                }
+            } catch (e: ApiException) {
+                when {
+                    e.statusCode == 401 -> {
+                        if (authToken == token) {
+                            endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
+                        }
+                    }
+                    e.statusCode == 408 -> {
+                        errorText = LOW_INTERNET_MESSAGE
+                        timeoutPrompt = TimeoutPrompt(
+                            retry = { authToken?.let { latestToken -> attemptAsk(latestToken, text) } }
+                        )
+                    }
+                    e.statusCode == 403 && session?.isAdmin != true -> {
+                        if (authToken == token) {
+                            session?.let { existing ->
+                                val updated = existing.copy(quotaRemaining = 0)
+                                session = updated
+                                saveAuth(token, updated)
+                            }
+                        }
+                        errorText = e.message ?: "سهمیه شما تمام شده است."
+                    }
+                    else -> errorText = e.message ?: "ارسال ناموفق بود."
+                }
+            } catch (e: Exception) {
+                errorText = e.message ?: "ارسال ناموفق بود."
+            } finally {
+                sending = false
+                busyInfo = null
+            }
+        }
     }
 
     // Refresh quota / validate the saved session whenever the user reaches Home.
@@ -414,19 +496,7 @@ private fun ScanAnswerApp() {
                             errorText = "کد ملی باید ۱۰ رقم باشد."
                         nationalCode == ADMIN_NATIONAL_CODE && pin.isNullOrBlank() ->
                             errorText = "رمز مدیر را وارد کنید."
-                        else -> scope.launch {
-                            busyText = "در حال بررسی کد ملی و سهمیه…"
-                            errorText = null
-                            try {
-                                val (token, newSession) = BackendApi.login(nationalCode, pin)
-                                setAuth(token, newSession)
-                                screen = Screen.Home
-                            } catch (e: Exception) {
-                                errorText = e.message ?: "خطایی رخ داد."
-                            } finally {
-                                busyText = null
-                            }
-                        }
+                        else -> attemptLogin(nationalCode, pin)
                     }
                 }
             )
@@ -524,46 +594,7 @@ private fun ScanAnswerApp() {
                                     if (token == null) {
                                         endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
                                     } else {
-                                        scope.launch {
-                                            sending = true
-                                            busyText = "در حال ارسال سند و دریافت پاسخ…"
-                                            errorText = null
-                                            try {
-                                                val result = BackendApi.ask(token, ocrText)
-                                                if (authToken == token) {
-                                                    answer = result.answer
-                                                    val updated = current.copy(
-                                                        quotaRemaining = result.quotaRemaining
-                                                    )
-                                                    session = updated
-                                                    saveAuth(token, updated)
-                                                }
-                                            } catch (e: ApiException) {
-                                                when {
-                                                    e.statusCode == 401 -> {
-                                                        if (authToken == token) {
-                                                            endSession(
-                                                                "نشست شما منقضی شده است. لطفاً دوباره وارد شوید."
-                                                            )
-                                                        }
-                                                    }
-                                                    e.statusCode == 403 && !current.isAdmin -> {
-                                                        if (authToken == token) {
-                                                            val updated = current.copy(quotaRemaining = 0)
-                                                            session = updated
-                                                            saveAuth(token, updated)
-                                                        }
-                                                        errorText = e.message ?: "سهمیه شما تمام شده است."
-                                                    }
-                                                    else -> errorText = e.message ?: "ارسال ناموفق بود."
-                                                }
-                                            } catch (e: Exception) {
-                                                errorText = e.message ?: "ارسال ناموفق بود."
-                                            } finally {
-                                                sending = false
-                                                busyText = null
-                                            }
-                                        }
+                                        attemptAsk(token, ocrText)
                                     }
                                 }
                             },
@@ -602,28 +633,12 @@ private fun ScanAnswerApp() {
             }
         }
 
-        if (busyText != null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.White.copy(alpha = 0.72f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Card(
-                    shape = RoundedCornerShape(24.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color.White),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 32.dp, vertical = 28.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        CircularProgressIndicator(color = Teal)
-                        Text(busyText ?: "", color = Ink, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
+        ServerBusyOverlay(info = busyInfo)
+        timeoutPrompt?.let { prompt ->
+            TimeoutWarningDialog(
+                prompt = prompt,
+                onDismiss = { timeoutPrompt = null }
+            )
         }
     }
 }
@@ -644,23 +659,19 @@ private fun LoginScreen(
             .padding(horizontal = 28.dp, vertical = 36.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Box(
-            modifier = Modifier
-                .size(86.dp)
-                .clip(RoundedCornerShape(26.dp))
-                .background(Color(0xFFE0F5F5)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = Icons.Filled.DocumentScanner,
-                contentDescription = null,
-                tint = Teal,
-                modifier = Modifier.size(46.dp)
-            )
-        }
-        Spacer(Modifier.height(22.dp))
-        Text("اسکن و پاسخ", fontSize = 34.sp, fontWeight = FontWeight.ExtraBold, color = Ink)
-        Spacer(Modifier.height(42.dp))
+        Image(
+            painter = painterResource(R.drawable.logo),
+            contentDescription = null,
+            modifier = Modifier.size(132.dp)
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            stringResource(R.string.app_name),
+            fontSize = 36.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = Ink
+        )
+        Spacer(Modifier.height(34.dp))
         Text(
             "ورود",
             fontSize = 28.sp,
@@ -756,6 +767,13 @@ private fun HomeScreen(
         else -> session.quotaRemaining.toFloat() / session.quotaTotal.toFloat()
     }
 
+    val hasCustomName = !session.isAdmin && session.name.isNotBlank()
+    val homeTitle = when {
+        session.isAdmin -> "حساب مدیر"
+        hasCustomName -> "خوش آمدید، ${session.name}"
+        else -> "سهمیه شما"
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -764,14 +782,18 @@ private fun HomeScreen(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                if (session.isAdmin) "حساب مدیر" else "سهمیه شما",
-                fontSize = 30.sp,
+                homeTitle,
+                fontSize = if (hasCustomName) 25.sp else 30.sp,
                 fontWeight = FontWeight.ExtraBold,
-                color = Ink
+                color = Ink,
+                maxLines = 2,
+                lineHeight = 34.sp,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
             )
             TextButton(onClick = onLogout) { Text("خروج") }
         }
@@ -1029,40 +1051,76 @@ private fun PreviewScreen(
                     ) {
                         Card(
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(28.dp),
-                            colors = CardDefaults.cardColors(containerColor = Color.White),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)
+                            shape = RoundedCornerShape(30.dp),
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFFFFFDF7)),
+                            border = BorderStroke(
+                                2.5.dp,
+                                Brush.horizontalGradient(
+                                    listOf(Color(0xFFFF7A00), Color(0xFFF2B705))
+                                )
+                            ),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 12.dp)
                         ) {
-                            Column(modifier = Modifier.padding(22.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                listOf(Color(0xFFFF7A00), Color(0xFFF2B705))
+                                            )
+                                        )
+                                        .padding(horizontal = 20.dp, vertical = 16.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
                                     Box(
                                         modifier = Modifier
-                                            .size(44.dp)
+                                            .size(50.dp)
                                             .clip(CircleShape)
-                                            .background(Color(0xFFE0F5F5)),
+                                            .background(Color.White.copy(alpha = 0.24f)),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
-                                            Icons.Filled.Lightbulb,
+                                            Icons.Filled.CheckCircle,
                                             contentDescription = null,
-                                            tint = Teal
+                                            tint = Color.White,
+                                            modifier = Modifier.size(32.dp)
                                         )
                                     }
                                     Spacer(Modifier.size(12.dp))
-                                    Text(
-                                        "پاسخ",
-                                        fontSize = 26.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = Ink
-                                    )
+                                    Column {
+                                        Text(
+                                            "پاسخ",
+                                            fontSize = 29.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = Color.White
+                                        )
+                                        Text(
+                                            "پاسخ سؤال شما آماده است",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color.White.copy(alpha = 0.92f)
+                                        )
+                                    }
                                 }
-                                Spacer(Modifier.height(14.dp))
-                                Text(
-                                    answer.orEmpty(),
-                                    fontSize = 20.sp,
-                                    lineHeight = 34.sp,
-                                    color = Ink
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(18.dp)
+                                        .clip(RoundedCornerShape(20.dp))
+                                        .background(Color(0xFFFFF3D6))
+                                        .padding(horizontal = 18.dp, vertical = 18.dp)
+                                ) {
+                                    SelectionContainer {
+                                        Text(
+                                            answer.orEmpty(),
+                                            fontSize = 22.sp,
+                                            lineHeight = 40.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF2A1608)
+                                        )
+                                    }
+                                }
                             }
                         }
 

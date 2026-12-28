@@ -1,26 +1,37 @@
 package ir.scananswer.app
 
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+const val SERVER_TIMEOUT_SECONDS = 30
+const val SERVER_TIMEOUT_MS = SERVER_TIMEOUT_SECONDS * 1000L
+const val LOW_INTERNET_MESSAGE =
+    "کیفیت اینترنت شما پایین است. لطفاً اتصال خود را بررسی کرده و دوباره تلاش کنید."
 
 const val ADMIN_NATIONAL_CODE = "6160069306"
 const val BACKEND_BASE_URL = "https://scan-answer-api.alikhan6076.workers.dev"
 
 data class Session(
     val nationalCode: String,
+    val name: String = "",
     val quotaTotal: Int,
     val quotaRemaining: Int,
     val isAdmin: Boolean = false
@@ -96,9 +107,9 @@ object BackendApi {
     private val client = OkHttpClient.Builder()
         .dns(workerDns)
         .connectTimeout(7, TimeUnit.SECONDS)
-        .readTimeout(100, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(112, TimeUnit.SECONDS)
+        .readTimeout(29, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -260,7 +271,7 @@ object BackendApi {
         path: String,
         token: String? = null,
         body: JSONObject? = null
-    ): JSONObject = withContext(Dispatchers.IO) {
+    ): JSONObject {
         val builder = Request.Builder()
             .url(BACKEND_BASE_URL + path)
             .header("Accept", "application/json")
@@ -273,39 +284,65 @@ object BackendApi {
             else -> null
         }
         builder.method(method, requestBody)
+        val request = builder.build()
 
-        try {
-            client.newCall(builder.build()).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
-                val data = try {
-                    JSONObject(raw)
-                } catch (_: Exception) {
-                    null
-                }
-                if (!response.isSuccessful || data == null || !data.optBoolean("ok", false)) {
-                    val serverMessage = data?.optString("error")?.takeIf { it.isNotBlank() }
-                    val message = when {
-                        serverMessage != null -> serverMessage
-                        response.code == 522 || response.code == 524 || response.code == 504 ->
-                            "سرویس پاسخ‌گویی در حال حاضر پاسخ نداد. لطفاً چند لحظه بعد دوباره تلاش کنید."
-                        else -> "ارتباط با سرور ناموفق بود. لطفاً دوباره تلاش کنید."
+        // Every backend call is bounded by 30 seconds. Cancelling the OkHttp call
+        // on timeout (via coroutine cancellation) also stops the socket wait.
+        val result = withTimeoutOrNull(SERVER_TIMEOUT_MS) {
+            suspendCancellableCoroutine<JSONObject> { continuation ->
+                val call = client.newCall(request)
+                continuation.invokeOnCancellation { runCatching { call.cancel() } }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (!continuation.isActive) return
+                        val message = when {
+                            e is SocketTimeoutException ->
+                                "زمان اتصال به سرور به پایان رسید. لطفاً دوباره تلاش کنید."
+                            call.isCanceled() -> LOW_INTERNET_MESSAGE
+                            else ->
+                                "اتصال به سرور برقرار نشد. اینترنت خود را بررسی کنید و دوباره تلاش کنید."
+                        }
+                        continuation.resumeWithException(ApiException(message, if (call.isCanceled()) 408 else 0))
                     }
-                    throw ApiException(message, response.code)
-                }
-                data
+
+                    override fun onResponse(call: Call, response: Response) {
+                        if (!continuation.isActive) {
+                            response.close()
+                            return
+                        }
+                        try {
+                            val parsed = response.use { res ->
+                                val raw = res.body?.string().orEmpty()
+                                val data = try {
+                                    JSONObject(raw)
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                if (!res.isSuccessful || data == null || !data.optBoolean("ok", false)) {
+                                    val serverMessage = data?.optString("error")?.takeIf { it.isNotBlank() }
+                                    val message = when {
+                                        serverMessage != null -> serverMessage
+                                        res.code == 522 || res.code == 524 || res.code == 504 ->
+                                            "سرویس پاسخ‌گویی در حال حاضر پاسخ نداد. لطفاً چند لحظه بعد دوباره تلاش کنید."
+                                        else -> "ارتباط با سرور ناموفق بود. لطفاً دوباره تلاش کنید."
+                                    }
+                                    throw ApiException(message, res.code)
+                                }
+                                data
+                            }
+                            if (continuation.isActive) continuation.resume(parsed)
+                        } catch (e: ApiException) {
+                            if (continuation.isActive) continuation.resumeWithException(e)
+                        } catch (e: Exception) {
+                            if (continuation.isActive) {
+                                continuation.resumeWithException(ApiException("پاسخ نامعتبر از سرور دریافت شد.", 0))
+                            }
+                        }
+                    }
+                })
             }
-        } catch (e: ApiException) {
-            throw e
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: SocketTimeoutException) {
-            throw ApiException("زمان اتصال به سرور به پایان رسید. لطفاً دوباره تلاش کنید.", 0)
-        } catch (e: Exception) {
-            throw ApiException(
-                "اتصال به سرور برقرار نشد. اینترنت خود را بررسی کنید و دوباره تلاش کنید.",
-                0
-            )
         }
+        return result ?: throw ApiException(LOW_INTERNET_MESSAGE, 408)
     }
 
     // ---- JSON helpers ----------------------------------------------------
@@ -314,6 +351,7 @@ object BackendApi {
 
     private fun parseSession(o: JSONObject): Session = Session(
         nationalCode = o.optString("nationalCode"),
+        name = o.optString("name"),
         quotaTotal = o.optInt("quotaTotal", 0),
         quotaRemaining = o.optInt("quotaRemaining", 0),
         isAdmin = o.optBoolean("isAdmin", false)

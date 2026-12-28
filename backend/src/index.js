@@ -201,6 +201,7 @@ function sessionFromAuth(auth) {
   if (auth.isAdmin) {
     return {
       nationalCode: ADMIN_NATIONAL_CODE,
+      name: '',
       quotaTotal: -1,
       quotaRemaining: -1,
       isAdmin: true,
@@ -209,6 +210,7 @@ function sessionFromAuth(auth) {
   const user = normalizeUser(auth.user);
   return {
     nationalCode: user.code,
+    name: user.name,
     quotaTotal: user.quotaTotal,
     quotaRemaining: user.quotaRemaining,
     isAdmin: false,
@@ -296,6 +298,7 @@ async function handleLogin(request, env) {
       const token = await createSession(env, ADMIN_NATIONAL_CODE, true);
       const session = {
         nationalCode: ADMIN_NATIONAL_CODE,
+        name: '',
         quotaTotal: -1,
         quotaRemaining: -1,
         isAdmin: true,
@@ -312,6 +315,7 @@ async function handleLogin(request, env) {
     const token = await createSession(env, code, false);
     const session = {
       nationalCode: String(user.code),
+      name: String(user.name || ''),
       quotaTotal: Math.max(0, Number(user.quota_total) || 0),
       quotaRemaining: Math.max(0, Number(user.quota_total) - Number(user.used)),
       isAdmin: false,
@@ -373,17 +377,18 @@ async function handleAsk(request, env) {
 
     let answer = '';
     let lastError = null;
-    // Stay under Cloudflare's 100-second proxy timeout so the client always
-    // receives a JSON response instead of an HTML 524 page.
-    const deadline = Date.now() + 82_000;
+    // The Android client waits at most 30 seconds for any server request, so
+    // finish model attempts well inside that window (leaving room for network
+    // latency) and let the client show the low-internet warning if needed.
+    const deadline = Date.now() + 24_000;
     for (const model of models) {
       const remainingMs = deadline - Date.now();
-      if (remainingMs < 3000) {
+      if (remainingMs < 2500) {
         lastError = lastError || new Error('مهلت پاسخ‌گویی سرویس به پایان رسید.');
         break;
       }
       try {
-        answer = await askModel(env, model, text, Math.min(35_000, remainingMs));
+        answer = await askModel(env, model, text, Math.min(13_000, remainingMs));
         if (answer) break;
       } catch (err) {
         lastError = err;
@@ -426,7 +431,7 @@ async function handleAsk(request, env) {
   }
 }
 
-async function askModel(env, modelRow, text, timeoutMs = 35_000) {
+async function askModel(env, modelRow, text, timeoutMs = 13_000) {
   const base = String(modelRow.base_url || '').trim().replace(/\/+$/, '');
   if (!base) throw new Error('آدرس سرویس تنظیم نشده است.');
   const endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;

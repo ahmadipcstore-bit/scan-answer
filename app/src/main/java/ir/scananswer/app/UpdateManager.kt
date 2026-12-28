@@ -188,7 +188,7 @@ object UpdateManager {
                 instanceFollowRedirects = false
                 requestMethod = "GET"
                 setRequestProperty("Accept", accept)
-                setRequestProperty("User-Agent", "ScanAnswer-Updater")
+                setRequestProperty("User-Agent", "PasokhYar-Updater")
                 setRequestProperty("Cache-Control", "no-cache")
             }
             val code = conn.responseCode
