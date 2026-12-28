@@ -729,11 +729,202 @@ object DocumentScan {
         return true
     }
 
+    private data class Blob(
+        val area: Int,
+        val minX: Int,
+        val minY: Int,
+        val maxX: Int,
+        val maxY: Int
+    )
+
+    private data class WarpGeometry(
+        val outW: Int,
+        val outH: Int,
+        val src: FloatArray,
+        val matrix: Matrix,
+        val ok: Boolean
+    )
+
     /**
-     * Warps the selected quad to an upright rectangle (perspective correction)
-     * so the page fills the output image.
+     * Detects the question + options region inside a photographed exam-app
+     * phone screen. Returns a normalized quad in the ORIGINAL image
+     * (TL, TR, BR, BL), or null when the screen/anchors are not found.
      */
-    fun warp(bitmap: Bitmap, quadNorm: FloatArray): Bitmap {
+    fun detectQuestionQuad(bitmap: Bitmap): FloatArray? {
+        val outer = detect(bitmap) ?: return null
+        val geometry = warpGeometry(bitmap, outer)
+        if (!geometry.ok) return null
+        val rectified = warp(bitmap, outer)
+        try {
+            val rect = detectQuestionRect(rectified) ?: return null
+            val inverse = Matrix()
+            if (!geometry.matrix.invert(inverse)) return null
+            val pts = floatArrayOf(
+                rect[0] * geometry.outW, rect[1] * geometry.outH,
+                rect[2] * geometry.outW, rect[1] * geometry.outH,
+                rect[2] * geometry.outW, rect[3] * geometry.outH,
+                rect[0] * geometry.outW, rect[3] * geometry.outH
+            )
+            inverse.mapPoints(pts)
+            for (i in 0 until 8 step 2) {
+                pts[i] = (pts[i] / bitmap.width).coerceIn(0f, 1f)
+                pts[i + 1] = (pts[i + 1] / bitmap.height).coerceIn(0f, 1f)
+            }
+            return pts
+        } finally {
+            rectified.recycle()
+        }
+    }
+
+    /**
+     * Finds [left, top, right, bottom] (normalized 0..1) of the question block
+     * inside an already-rectified phone screen, using the orange question
+     * number badge (top anchor) and the green/red action button (bottom anchor).
+     */
+    private fun detectQuestionRect(bitmap: Bitmap): FloatArray? {
+        val srcW = bitmap.width
+        val srcH = bitmap.height
+        if (srcW < 32 || srcH < 32) return null
+        val scale = min(1f, 900f / max(srcW, srcH))
+        val w = max(32, (srcW * scale).roundToInt())
+        val h = max(32, (srcH * scale).roundToInt())
+        val small = Bitmap.createScaledBitmap(bitmap, w, h, true)
+        val pixels = IntArray(w * h)
+        small.getPixels(pixels, 0, w, 0, 0, w, h)
+        if (small !== bitmap) small.recycle()
+
+        val n = w * h
+        val red = IntArray(n)
+        val green = IntArray(n)
+        val blue = IntArray(n)
+        for (i in 0 until n) {
+            val c = pixels[i]
+            red[i] = (c shr 16) and 0xFF
+            green[i] = (c shr 8) and 0xFF
+            blue[i] = c and 0xFF
+        }
+
+        // Bottom anchor: the solid green "next question" button or the red
+        // "finish exam" button in the lower-left part of the question panel.
+        val button = findLargestBlob(
+            red, green, blue, w, h,
+            (w * 0.0f).toInt(), (h * 0.45f).toInt(),
+            (w * 0.68f).toInt(), (h * 0.92f).toInt(),
+            (n * 0.0055f).toInt().coerceAtLeast(80)
+        ) { r, g, b ->
+            val isGreen = g > 55 && g > r * 1.15f && g > b * 1.08f && (g - r) > 10
+            val isRed = r > 100 && r > g * 1.35f && r > b * 1.25f && (r - g) > 35
+            isGreen || isRed
+        } ?: return null
+        if (button.maxX - button.minX < w * 0.10f ||
+            button.maxY - button.minY < h * 0.018f
+        ) return null
+
+        // Top anchor: the orange-ringed question-number badge near the right
+        // edge. Limit x below 0.94w so cracked-glass edges do not interfere.
+        val circle = findLargestBlob(
+            red, green, blue, w, h,
+            (w * 0.72f).toInt(), (h * 0.10f).toInt(),
+            (w * 0.94f).toInt(), (h * 0.42f).toInt(),
+            (n * 0.0006f).toInt().coerceAtLeast(40)
+        ) { r, g, b ->
+            r > 90 && g > 55 && (r - b) > 20 && (r - g) > 4 && (r - g) < 110
+        } ?: return null
+        if (circle.maxX - circle.minX < w * 0.025f ||
+            circle.maxY - circle.minY < h * 0.015f
+        ) return null
+
+        val circleTop = circle.minY.toFloat() / h
+        val buttonTop = button.minY.toFloat() / h
+        if (circleTop > 0.55f || buttonTop < 0.45f || buttonTop <= circleTop + 0.12f) {
+            return null
+        }
+        val top = (circleTop - 0.012f).coerceIn(0.04f, 0.55f)
+        val bottom = (buttonTop - 0.012f).coerceIn(top + 0.12f, 0.98f)
+        return floatArrayOf(0.02f, top, 0.995f, bottom)
+    }
+
+    private fun findLargestBlob(
+        red: IntArray,
+        green: IntArray,
+        blue: IntArray,
+        w: Int,
+        h: Int,
+        rx0: Int,
+        ry0: Int,
+        rx1: Int,
+        ry1: Int,
+        minArea: Int,
+        accept: (Int, Int, Int) -> Boolean
+    ): Blob? {
+        val x0 = rx0.coerceIn(0, w - 1)
+        val y0 = ry0.coerceIn(0, h - 1)
+        val x1 = rx1.coerceIn(x0 + 1, w)
+        val y1 = ry1.coerceIn(y0 + 1, h)
+        val n = w * h
+        val visited = BooleanArray(n)
+        val stack = IntArray(n)
+        var best: Blob? = null
+        for (y in y0 until y1) {
+            val row = y * w
+            for (x in x0 until x1) {
+                val start = row + x
+                if (visited[start] || !accept(red[start], green[start], blue[start])) continue
+                var top = 0
+                stack[top++] = start
+                visited[start] = true
+                var area = 0
+                var minX = x
+                var maxX = x
+                var minY = y
+                var maxY = y
+                while (top > 0) {
+                    val p = stack[--top]
+                    area++
+                    val px = p % w
+                    val py = p / w
+                    if (px < minX) minX = px
+                    if (px > maxX) maxX = px
+                    if (py < minY) minY = py
+                    if (py > maxY) maxY = py
+                    if (px > x0) {
+                        val q = p - 1
+                        if (!visited[q] && accept(red[q], green[q], blue[q])) {
+                            visited[q] = true
+                            stack[top++] = q
+                        }
+                    }
+                    if (px < x1 - 1) {
+                        val q = p + 1
+                        if (!visited[q] && accept(red[q], green[q], blue[q])) {
+                            visited[q] = true
+                            stack[top++] = q
+                        }
+                    }
+                    if (py > y0) {
+                        val q = p - w
+                        if (!visited[q] && accept(red[q], green[q], blue[q])) {
+                            visited[q] = true
+                            stack[top++] = q
+                        }
+                    }
+                    if (py < y1 - 1) {
+                        val q = p + w
+                        if (!visited[q] && accept(red[q], green[q], blue[q])) {
+                            visited[q] = true
+                            stack[top++] = q
+                        }
+                    }
+                }
+                if (area >= minArea && (best == null || area > best.area)) {
+                    best = Blob(area, minX, minY, maxX, maxY)
+                }
+            }
+        }
+        return best
+    }
+
+    private fun warpGeometry(bitmap: Bitmap, quadNorm: FloatArray): WarpGeometry {
         val w = bitmap.width
         val h = bitmap.height
         val src = floatArrayOf(
@@ -762,12 +953,26 @@ object DocumentScan {
         )
         val matrix = Matrix()
         val ok = matrix.setPolyToPoly(src, 0, dst, 0, 4)
+        return WarpGeometry(outW, outH, src, matrix, ok)
+    }
+
+    /**
+     * Warps the selected quad to an upright rectangle (perspective correction)
+     * so the page fills the output image.
+     */
+    fun warp(bitmap: Bitmap, quadNorm: FloatArray): Bitmap {
+        val w = bitmap.width
+        val h = bitmap.height
+        val geometry = warpGeometry(bitmap, quadNorm)
+        val outW = geometry.outW
+        val outH = geometry.outH
+        val src = geometry.src
         val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         canvas.drawColor(Color.WHITE)
         val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-        if (ok) {
-            canvas.drawBitmap(bitmap, matrix, paint)
+        if (geometry.ok) {
+            canvas.drawBitmap(bitmap, geometry.matrix, paint)
         } else {
             // Degenerate quad: fall back to its bounding box.
             val xs = floatArrayOf(src[0], src[2], src[4], src[6])

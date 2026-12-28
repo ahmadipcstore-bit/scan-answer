@@ -327,11 +327,24 @@ fun CropScreen(
     }
     var confirming by remember(uri, rotation) { mutableStateOf(false) }
 
-    // Auto-detect the document quad once per orientation. If edge detection
-    // fails, fall back to the bounding box of the OCR text.
+    // Auto-detect the question region inside a photographed exam screen first;
+    // otherwise fall back to the document/page edges (or OCR text bounds).
     LaunchedEffect(bitmap) {
         val current = bitmap ?: return@LaunchedEffect
         if (autoPlaced) return@LaunchedEffect
+        val questionQuad = withContext(Dispatchers.Default) {
+            try {
+                DocumentScan.detectQuestionQuad(current)
+            } catch (e: Exception) {
+                null
+            }
+        }
+        if (questionQuad != null) {
+            quad = questionQuad
+            statusNote = "محدودهٔ سؤال خودکار تشخیص داده شد؛ در صورت نیاز گوشه‌ها را بکشید."
+            autoPlaced = true
+            return@LaunchedEffect
+        }
         val detected = withContext(Dispatchers.Default) {
             try {
                 DocumentScan.detect(current)

@@ -6,6 +6,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -68,6 +70,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -96,9 +99,13 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 private val Teal = Color(0xFF0AA6A6)
 private val Blue = Color(0xFF1287C9)
@@ -219,6 +226,95 @@ private fun ScanAnswerApp() {
     var binaOcr by remember { mutableStateOf<BinaOcr?>(null) }
 
     var busyText by remember { mutableStateOf<String?>(null) }
+
+    var updateState by remember { mutableStateOf<UpdateState>(UpdateState.Checking) }
+    var updateRetry by remember { mutableStateOf(0) }
+    var installOnResume by remember { mutableStateOf(false) }
+    var canInstallNow by remember { mutableStateOf(UpdateManager.canInstallPackages(context)) }
+    val updateLifecycleOwner = LocalLifecycleOwner.current
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+
+    fun launchUpdateInstaller(file: File) {
+        try {
+            UpdateManager.launchInstaller(context, file)
+        } catch (e: Exception) {
+            updateState = UpdateState.Error(e.message ?: "باز کردن نصب‌کننده ناموفق بود.")
+        }
+    }
+
+    LaunchedEffect(updateRetry) {
+        updateState = UpdateState.Checking
+        installOnResume = false
+        try {
+            val info = UpdateManager.checkForUpdate()
+            if (info == null) {
+                updateState = UpdateState.UpToDate
+            } else {
+                updateState = UpdateState.Downloading(info, 0)
+                val file = UpdateManager.downloadAndVerify(context, info) { pct ->
+                    mainHandler.post {
+                        updateState = UpdateState.Downloading(info, pct)
+                    }
+                }
+                updateState = UpdateState.ReadyToInstall(info, file)
+                canInstallNow = UpdateManager.canInstallPackages(context)
+                if (canInstallNow) {
+                    launchUpdateInstaller(file)
+                } else {
+                    installOnResume = true
+                    UpdateManager.openInstallPermissionSettings(context)
+                }
+            }
+        } catch (e: Exception) {
+            updateState = UpdateState.Error(e.message ?: "خطا در بررسی به‌روزرسانی")
+        }
+    }
+
+    DisposableEffect(updateLifecycleOwner, updateState) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val canInstall = UpdateManager.canInstallPackages(context)
+                canInstallNow = canInstall
+                val state = updateState
+                if (state is UpdateState.ReadyToInstall && installOnResume && canInstall) {
+                    installOnResume = false
+                    launchUpdateInstaller(state.file)
+                }
+            }
+        }
+        updateLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { updateLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    if (updateState !is UpdateState.UpToDate) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(PageBackground)
+                .safeDrawingPadding()
+        ) {
+            UpdateScreen(
+                state = updateState,
+                canInstall = canInstallNow,
+                onRetry = { updateRetry++ },
+                onInstall = {
+                    val state = updateState
+                    if (state is UpdateState.ReadyToInstall) {
+                        installOnResume = false
+                        launchUpdateInstaller(state.file)
+                    }
+                },
+                onPermission = {
+                    val state = updateState
+                    if (state is UpdateState.ReadyToInstall) {
+                        installOnResume = true
+                    }
+                    UpdateManager.openInstallPermissionSettings(context)
+                }
+            )
+        }
+        return
+    }
 
     fun persistSession(value: Session?) {
         val editor = prefs.edit()
@@ -1051,6 +1147,168 @@ private fun PreviewScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun UpdateScreen(
+    state: UpdateState,
+    canInstall: Boolean,
+    onRetry: () -> Unit,
+    onInstall: () -> Unit,
+    onPermission: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 28.dp, vertical = 36.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(96.dp)
+                .clip(RoundedCornerShape(28.dp))
+                .background(Color(0xFFE0F5F5)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Filled.Refresh,
+                contentDescription = null,
+                tint = Teal,
+                modifier = Modifier.size(48.dp)
+            )
+        }
+        Spacer(Modifier.height(22.dp))
+        Text(
+            "به‌روزرسانی برنامه",
+            fontSize = 28.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = Ink,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(10.dp))
+
+        when (state) {
+            UpdateState.Checking -> {
+                Text(
+                    "در حال بررسی به‌روزرسانی…",
+                    color = Muted,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(22.dp))
+                CircularProgressIndicator(color = Teal)
+            }
+
+            is UpdateState.Downloading -> {
+                Text(
+                    "نسخهٔ جدید ${state.info.versionName} در دسترس است",
+                    fontWeight = FontWeight.Bold,
+                    color = Ink,
+                    textAlign = TextAlign.Center
+                )
+                if (state.info.notes.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        state.info.notes,
+                        color = Muted,
+                        textAlign = TextAlign.Center,
+                        fontSize = 14.sp
+                    )
+                }
+                Spacer(Modifier.height(22.dp))
+                LinearProgressIndicator(
+                    progress = { state.progress.coerceIn(0, 100) / 100f },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(10.dp)
+                        .clip(RoundedCornerShape(99.dp)),
+                    color = Teal,
+                    trackColor = Color(0xFFE3EEF2)
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    if (state.progress > 0) "در حال دانلود به‌روزرسانی… ٪${state.progress}"
+                    else "در حال دانلود به‌روزرسانی…",
+                    color = Muted
+                )
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "برای ادامهٔ استفاده، نصب نسخهٔ جدید الزامی است.",
+                    color = Color(0xFFC62828),
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    fontSize = 14.sp
+                )
+            }
+
+            is UpdateState.ReadyToInstall -> {
+                Text(
+                    "نسخهٔ جدید ${state.info.versionName} دانلود شد",
+                    fontWeight = FontWeight.Bold,
+                    color = Ink,
+                    textAlign = TextAlign.Center
+                )
+                if (state.info.notes.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        state.info.notes,
+                        color = Muted,
+                        textAlign = TextAlign.Center,
+                        fontSize = 14.sp
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    "برای ادامه باید نسخهٔ جدید نصب شود. اگر پنجرهٔ نصب باز نشد، دکمهٔ زیر را بزنید.",
+                    color = Muted,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(22.dp))
+                if (canInstall) {
+                    GradientButton(
+                        text = "نصب به‌روزرسانی",
+                        icon = { Icon(Icons.Filled.CheckCircle, null, tint = Color.White) }
+                    ) { onInstall() }
+                } else {
+                    GradientButton(
+                        text = "اجازهٔ نصب به‌روزرسانی",
+                        icon = { Icon(Icons.Filled.CheckCircle, null, tint = Color.White) }
+                    ) { onPermission() }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "در صفحهٔ بعد گزینهٔ «مجاز کردن از این منبع» را روشن کنید.",
+                        color = Muted,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+
+            is UpdateState.Error -> {
+                Text(
+                    state.message,
+                    color = Color(0xFFC62828),
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(22.dp))
+                GradientButton(
+                    text = "تلاش مجدد",
+                    icon = { Icon(Icons.Filled.Refresh, null, tint = Color.White) }
+                ) { onRetry() }
+            }
+
+            else -> Unit
+        }
+
+        Spacer(Modifier.height(28.dp))
+        Text(
+            "نسخهٔ فعلی: ${BuildConfig.VERSION_NAME}",
+            color = Muted,
+            fontSize = 13.sp
+        )
     }
 }
 
