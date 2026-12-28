@@ -1,7 +1,7 @@
 {
-  "versionCode": 22,
-  "versionName": "0.16.0",
-  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.16.0/ScanAnswer-v0.16.0-release.apk",
-  "sha256": "b541512d3abcf7faee585b49ef279056d7c47cb2370e6319c95876d0b11ecc17",
-  "notes": "نسخهٔ ۰.۱۶.۰ — پرامپت سیستم به‌صورت یک پرامپت مشترک برای همهٔ مدل‌ها تنظیم می‌شود و دیگر نیازی به وارد کردن جداگانهٔ آن برای هر مدل نیست."
+  "versionCode": 23,
+  "versionName": "0.16.1",
+  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.16.1/ScanAnswer-v0.16.1-release.apk",
+  "sha256": "9726b5fa52c246b139d74f2a587a4e05986a07f71d3954d519f9d12c73924c2f",
+  "notes": "نسخهٔ ۰.۱۶.۱ — افزودن گروهی چند کلید API در یک فرم برای سرویس‌هایی که آدرس و نام مدل ثابت دارند؛ برای هر کلید یک مدل جداگانه ساخته می‌شود تا در صورت خطا یا محدودیت نرخ، کلید بعدی امتحان شود."
 }

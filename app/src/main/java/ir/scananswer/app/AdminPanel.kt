@@ -77,6 +77,7 @@ fun AdminPanelScreen(
     var deletingUser by remember { mutableStateOf<AppUser?>(null) }
 
     var showAddModel by remember { mutableStateOf(false) }
+    var showBulkAddModel by remember { mutableStateOf(false) }
     var editingModel by remember { mutableStateOf<AiModelConfig?>(null) }
     var deletingModel by remember { mutableStateOf<AiModelConfig?>(null) }
 
@@ -403,6 +404,18 @@ fun AdminPanelScreen(
                         fontSize = 12.sp
                     )
                 }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = { showBulkAddModel = true },
+                    enabled = !busyAction
+                ) {
+                    Text("افزودن گروهی کلیدها", fontWeight = FontWeight.Bold)
+                }
                 TextButton(
                     onClick = { showAddModel = true },
                     enabled = !busyAction
@@ -609,6 +622,16 @@ fun AdminPanelScreen(
             }
         )
     }
+    if (showBulkAddModel) {
+        BulkModelDialog(
+            onDismiss = { showBulkAddModel = false },
+            onSave = { label, baseUrl, model, apiKeys ->
+                perform {
+                    BackendApi.adminBulkAddModels(token, label, baseUrl, model, apiKeys)
+                }
+            }
+        )
+    }
     if (showAddModel) {
         ModelEditDialog(
             initial = null,
@@ -651,6 +674,135 @@ fun AdminPanelScreen(
             }
         )
     }
+}
+
+@Composable
+private fun BulkModelDialog(
+    onDismiss: () -> Unit,
+    onSave: suspend (
+        label: String,
+        baseUrl: String,
+        model: String,
+        apiKeys: List<String>
+    ) -> String?
+) {
+    val scope = rememberCoroutineScope()
+    var label by remember { mutableStateOf("") }
+    var baseUrl by remember { mutableStateOf("") }
+    var model by remember { mutableStateOf("") }
+    var keysText by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    var savingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = {
+            Text(
+                "افزودن گروهی مدل‌ها",
+                fontWeight = FontWeight.ExtraBold,
+                color = AdminInk,
+                fontSize = 18.sp
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    "برای یک سرویس با آدرس و مدل ثابت، کلیدهای API را در یک فرم وارد کنید؛ برای هر کلید یک مدل جداگانه ساخته می‌شود تا در صورت خطا یا محدودیت نرخ، کلید بعدی امتحان شود.",
+                    color = AdminMuted,
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it; error = null },
+                    label = { Text("نام نمایشی (اختیاری؛ مثلاً DeepSeek)") },
+                    singleLine = true,
+                    enabled = !saving,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = { baseUrl = it; error = null },
+                    label = { Text("آدرس Base URL (مثلاً https://api.example.com/v1)") },
+                    singleLine = true,
+                    enabled = !saving,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = model,
+                    onValueChange = { model = it; error = null },
+                    label = { Text("شناسه مدل (مثلاً deepseek-v4.1-flash:free)") },
+                    singleLine = true,
+                    enabled = !saving,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = keysText,
+                    onValueChange = { keysText = it; error = null },
+                    label = { Text("کلیدهای API — هر خط یک کلید") },
+                    minLines = 4,
+                    maxLines = 10,
+                    enabled = !saving,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (error != null) {
+                    Text(
+                        error ?: "",
+                        color = AdminRed,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                }
+                if (saving) {
+                    ServerWaitTimerLine(startedAt = savingStartedAt)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !saving,
+                onClick = {
+                    val url = baseUrl.trim()
+                    val keys = keysText.lines()
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .distinct()
+                    when {
+                        url.isBlank() || (!url.startsWith("http://") && !url.startsWith("https://")) ->
+                            error = "آدرس API باید با http:// یا https:// شروع شود."
+                        model.isBlank() -> error = "شناسه مدل را وارد کنید."
+                        keys.isEmpty() -> error = "حداقل یک کلید API وارد کنید."
+                        keys.size > 50 -> error = "حداکثر ۵۰ کلید در هر بار مجاز است."
+                        else -> {
+                            scope.launch {
+                                saving = true
+                                savingStartedAt = SystemClock.elapsedRealtime()
+                                val result = onSave(label.trim(), url, model.trim(), keys)
+                                saving = false
+                                if (result != null) error = result else onDismiss()
+                            }
+                        }
+                    }
+                }
+            ) {
+                if (saving) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = AdminTeal,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Text("ذخیره", fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !saving) { Text("انصراف") }
+        }
+    )
 }
 
 @Composable

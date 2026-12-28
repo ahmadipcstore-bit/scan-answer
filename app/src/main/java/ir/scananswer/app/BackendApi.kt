@@ -232,6 +232,22 @@ object BackendApi {
         return parseModel(data.getJSONObject("model"))
     }
 
+    suspend fun adminBulkAddModels(
+        token: String,
+        label: String,
+        baseUrl: String,
+        model: String,
+        apiKeys: List<String>
+    ): Int {
+        val body = JSONObject()
+            .put("label", label)
+            .put("baseUrl", baseUrl)
+            .put("model", model)
+            .put("apiKeys", JSONArray(apiKeys))
+        val data = request("POST", "/api/admin/models/bulk", token = token, body = body)
+        return data.optInt("created", 0)
+    }
+
     suspend fun adminUpdateModel(
         token: String,
         id: String,

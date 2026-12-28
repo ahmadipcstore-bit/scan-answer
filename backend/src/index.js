@@ -735,6 +735,47 @@ async function handleAdmin(request, env, subPath) {
         const created = await env.DB.prepare('SELECT * FROM models WHERE id = ?').bind(id).first();
         return ok({ model: publicModel(created) });
       }
+      if (parts.length === 2 && parts[1] === 'bulk' && method === 'POST') {
+        const body = await readJson(request);
+        const baseUrl = String(body.baseUrl ?? '').trim();
+        const model = String(body.model ?? '').trim();
+        const baseLabel = String(body.label ?? '').trim();
+        let keysRaw = body.apiKeys;
+        if (!Array.isArray(keysRaw)) keysRaw = String(body.apiKeys ?? '').split(/\r?\n/);
+        const keys = [...new Set(keysRaw.map((k) => String(k ?? '').trim()).filter(Boolean))];
+        if (!baseUrl || (!baseUrl.startsWith('http://') && !baseUrl.startsWith('https://'))) {
+          return fail('آدرس API باید با http:// یا https:// شروع شود.', 400);
+        }
+        if (!model) return fail('شناسهٔ مدل را وارد کنید.', 400);
+        if (keys.length === 0) return fail('حداقل یک کلید API وارد کنید.', 400);
+        if (keys.length > 50) return fail('حداکثر ۵۰ کلید در هر بار مجاز است.', 400);
+        if (keys.some((k) => k.length > 500)) return fail('طول یکی از کلیدها نامعتبر است.', 400);
+        const label = baseLabel || model;
+        const maxRow = await env.DB.prepare('SELECT COALESCE(MAX(position), 0) AS maxPos FROM models').first();
+        const startPos = Number(maxRow ? maxRow.maxPos : 0) + 1;
+        const now = Date.now();
+        const ids = [];
+        const statements = [];
+        for (let i = 0; i < keys.length; i++) {
+          const id = crypto.randomUUID();
+          ids.push(id);
+          const enc = await encryptSecret(env, keys[i]);
+          const itemLabel = keys.length === 1 ? label : `${label} ${i + 1}`;
+          statements.push(
+            env.DB.prepare(
+              'INSERT INTO models (id, label, base_url, api_key_enc, model, system_prompt, enabled, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            ).bind(id, itemLabel, baseUrl, enc, model, '', 1, startPos + i, now + i, now + i)
+          );
+        }
+        await env.DB.batch(statements);
+        const placeholders = ids.map(() => '?').join(',');
+        const rows = await env.DB.prepare(
+          `SELECT * FROM models WHERE id IN (${placeholders}) ORDER BY position ASC`
+        )
+          .bind(...ids)
+          .all();
+        return ok({ models: (rows.results || []).map(publicModel), created: ids.length });
+      }
       if (parts.length === 2 && method === 'PUT') {
         const id = decodeURIComponent(parts[1]);
         const existing = await env.DB.prepare('SELECT * FROM models WHERE id = ?').bind(id).first();
