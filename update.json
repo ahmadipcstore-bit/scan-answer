@@ -1,7 +1,7 @@
 {
-  "versionCode": 18,
-  "versionName": "0.13.0",
-  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.13.0/ScanAnswer-v0.13.0.apk",
-  "sha256": "f7dca0dd328250169465be48a153baa781252fdbf0437005470a7a76b4fb3a54",
-  "notes": "نسخهٔ آزمایشی ۰.۱۳.۰ — نمایش شمارهٔ نسخه (Build) در صفحهٔ ورود. پس از نصب، شمارهٔ نسخه باید ۰.۱۳.۰ (۱۸) شود."
+  "versionCode": 19,
+  "versionName": "0.14.0",
+  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.14.0/ScanAnswer-v0.14.0-release.apk",
+  "sha256": "871e0b932327c1281f58c5dcc1c19bca282deee8734159ac2e22a003060ca65c",
+  "notes": "نسخهٔ ۰.۱۴.۰ — اتصال امن به سرور برای مدیریت کاربران و سهمیه‌ها، پنل مدیر با رمز ورود، و بهبود امنیت و پایداری سرویس."
 }
