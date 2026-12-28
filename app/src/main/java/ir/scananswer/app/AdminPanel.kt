@@ -21,6 +21,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -38,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -59,6 +61,7 @@ fun AdminPanelScreen(
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var users by remember { mutableStateOf<List<AppUser>>(emptyList()) }
     var models by remember { mutableStateOf<List<AiModelConfig>>(emptyList()) }
     var systemPrompt by remember { mutableStateOf("") }
@@ -68,9 +71,24 @@ fun AdminPanelScreen(
     var loadingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
     var busyAction by remember { mutableStateOf(false) }
     var busyActionStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
+    var busyMessage by remember { mutableStateOf("در حال ارسال درخواست به سرور…") }
     var screenError by remember { mutableStateOf<String?>(null) }
     var reloadKey by remember { mutableStateOf(0) }
     var timeoutPrompt by remember { mutableStateOf<TimeoutPrompt?>(null) }
+
+    var selectedModelIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showingBulkEdit by remember { mutableStateOf(false) }
+    var bulkDeleteConfirm by remember { mutableStateOf(false) }
+    var copyingModel by remember { mutableStateOf<AiModelConfig?>(null) }
+    var showChangePin by remember { mutableStateOf(false) }
+    var testSummary by remember { mutableStateOf<String?>(null) }
+    var promptTestResults by remember { mutableStateOf<List<Pair<String, ModelTestResult>>?>(null) }
+    var viewingHistory by remember { mutableStateOf<AppUser?>(null) }
+    var userQuery by remember { mutableStateOf("") }
+    var questionQuery by remember { mutableStateOf("") }
+    var adminQuestions by remember { mutableStateOf<List<HistoryItem>>(emptyList()) }
+    var questionsReloadKey by remember { mutableStateOf(0) }
+    var questionsLoading by remember { mutableStateOf(false) }
 
     var showAddUser by remember { mutableStateOf(false) }
     var editingUser by remember { mutableStateOf<AppUser?>(null) }
@@ -98,6 +116,7 @@ fun AdminPanelScreen(
         if (busyAction) return
         scope.launch {
             busyAction = true
+            busyMessage = "در حال ارسال درخواست به سرور…"
             busyActionStartedAt = SystemClock.elapsedRealtime()
             timeoutPrompt = null
             screenError = null
@@ -112,6 +131,69 @@ fun AdminPanelScreen(
         }
     }
 
+    fun runTestModels(targets: List<AiModelConfig>, mode: String) {
+        if (busyAction || targets.isEmpty()) return
+        scope.launch {
+            busyAction = true
+            busyActionStartedAt = SystemClock.elapsedRealtime()
+            busyMessage = if (mode == "prompt") "در حال تست پرامپت مدل‌ها…" else "در حال تست مدل‌ها…"
+            timeoutPrompt = null
+            screenError = null
+            testSummary = null
+            val results = ArrayList<Pair<String, ModelTestResult>>()
+            for ((index, target) in targets.withIndex()) {
+                busyMessage = "تست ${target.label} (${index + 1} از ${targets.size})…"
+                try {
+                    val result = BackendApi.adminTestModel(token, target.id, mode)
+                    results.add(target.label to result)
+                    if (mode == "basic") {
+                        val okCount = results.count { it.second.success }
+                        testSummary = "نتیجهٔ تست: ${okCount} موفق از ${results.size} — آخرین: ${target.label} " +
+                            if (result.success) "✅ (${result.latencyMs} میلی‌ثانیه)" else "❌ ${result.error.take(120)}"
+                    }
+                } catch (e: ApiException) {
+                    if (e.statusCode == 401) {
+                        onAuthExpired()
+                        busyAction = false
+                        return@launch
+                    }
+                    results.add(target.label to ModelTestResult(false, 0, "", "error", e.message ?: "خطای ارتباط با سرور"))
+                    if (e.statusCode == 408) {
+                        screenError = LOW_INTERNET_MESSAGE
+                        break
+                    }
+                } catch (e: Exception) {
+                    results.add(target.label to ModelTestResult(false, 0, "", "error", e.message ?: "خطای نامشخص"))
+                }
+            }
+            busyAction = false
+            if (mode == "prompt") {
+                promptTestResults = results.toList()
+            } else {
+                val okCount = results.count { it.second.success }
+                var summary = "تست مدل‌ها تمام شد: $okCount موفق از ${results.size}"
+                val firstFail = results.firstOrNull { !it.second.success }
+                if (firstFail != null) summary += " — خطای «${firstFail.first}»: ${firstFail.second.error.take(160)}"
+                testSummary = summary
+            }
+            reloadKey += 1
+        }
+    }
+
+    LaunchedEffect(questionsReloadKey) {
+        questionsLoading = true
+        try {
+            adminQuestions = BackendApi.adminListQuestions(token, query = questionQuery, limit = 50)
+        } catch (e: ApiException) {
+            if (e.statusCode == 401) onAuthExpired()
+            else if (e.statusCode != 408) screenError = e.message ?: "دریافت سؤال‌ها ناموفق بود."
+        } catch (e: Exception) {
+            screenError = e.message ?: "دریافت سؤال‌ها ناموفق بود."
+        } finally {
+            questionsLoading = false
+        }
+    }
+
     LaunchedEffect(reloadKey) {
         loading = true
         loadingStartedAt = SystemClock.elapsedRealtime()
@@ -123,6 +205,7 @@ fun AdminPanelScreen(
             systemPrompt = loadedPrompt
             systemPromptDraft = loadedPrompt
             models = loadedModels
+            selectedModelIds = selectedModelIds.filter { id -> loadedModels.any { it.id == id } }.toSet()
             loadedOnce = true
             screenError = null
         } catch (e: ApiException) {
@@ -201,6 +284,12 @@ fun AdminPanelScreen(
                     color = AdminMuted,
                     fontSize = 12.sp
                 )
+                TextButton(
+                    onClick = { showChangePin = true },
+                    enabled = !busyAction
+                ) {
+                    Text("تغییر رمز مدیر", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
             }
         }
 
@@ -287,12 +376,50 @@ fun AdminPanelScreen(
                 }
             }
             Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = userQuery,
+                onValueChange = { userQuery = it },
+                label = { Text("جستجوی کاربر (نام یا کد ملی)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp)
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(
+                    onClick = {
+                        val sb = StringBuilder("code,name,quotaTotal,remaining,questions,lastUsed\n")
+                        for (u in users) {
+                            sb.append(csvCell(u.code)).append(',')
+                                .append(csvCell(u.name)).append(',')
+                                .append(u.quotaTotal).append(',')
+                                .append(u.remaining).append(',')
+                                .append(u.questionCount).append(',')
+                                .append(csvCell(if (u.lastUsedAt > 0) formatTimestamp(u.lastUsedAt) else ""))
+                                .append('\n')
+                        }
+                        sharePlainText(context, "گزارش کاربران", sb.toString())
+                    },
+                    enabled = users.isNotEmpty() && !busyAction
+                ) {
+                    Text("خروجی CSV کاربران", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
+            }
 
+            val filteredUsers = users.filter { u ->
+                val q = userQuery.trim()
+                q.isEmpty() || u.code.contains(q) || u.name.contains(q, ignoreCase = true)
+            }
             if (users.isEmpty()) {
                 Text("هنوز کاربری ثبت نشده است.", color = AdminMuted)
                 Spacer(Modifier.height(8.dp))
+            } else if (filteredUsers.isEmpty()) {
+                Text("کاربری با این جستجو پیدا نشد.", color = AdminMuted)
+                Spacer(Modifier.height(8.dp))
             } else {
-                for (user in users) {
+                for (user in filteredUsers) {
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -320,8 +447,20 @@ fun AdminPanelScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     fontSize = 14.sp
                                 )
+                                Text(
+                                    "سؤال‌ها: ${user.questionCount} • آخرین استفاده: " +
+                                        if (user.lastUsedAt > 0) formatTimestamp(user.lastUsedAt) else "بدون سؤال",
+                                    color = AdminMuted,
+                                    fontSize = 12.sp
+                                )
                             }
                             Column(horizontalAlignment = Alignment.End) {
+                                TextButton(
+                                    onClick = { viewingHistory = user },
+                                    enabled = !busyAction
+                                ) {
+                                    Text("سابقه", fontSize = 13.sp)
+                                }
                                 TextButton(
                                     onClick = { editingUser = user },
                                     enabled = !busyAction
@@ -340,7 +479,109 @@ fun AdminPanelScreen(
                 }
             }
 
-            Spacer(Modifier.height(26.dp))
+            Spacer(Modifier.height(22.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        "سؤال‌های کاربران",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = AdminInk
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "جستجو در متن سؤال، پاسخ، نام یا کد ملی؛ آخرین ۵۰ مورد نمایش داده می‌شود.",
+                        color = AdminMuted,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = questionQuery,
+                            onValueChange = { questionQuery = it },
+                            label = { Text("جستجو در سؤال‌ها") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        TextButton(
+                            onClick = { questionsReloadKey += 1 },
+                            enabled = !questionsLoading && !busyAction
+                        ) {
+                            Text("جستجو", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = {
+                                val sb = StringBuilder("code,name,createdAt,question,answer,cached,model\n")
+                                for (q in adminQuestions) {
+                                    sb.append(csvCell(q.code)).append(',')
+                                        .append(csvCell(q.name)).append(',')
+                                        .append(csvCell(formatTimestamp(q.createdAt))).append(',')
+                                        .append(csvCell(q.question)).append(',')
+                                        .append(csvCell(q.answer)).append(',')
+                                        .append(if (q.cached) "بله" else "خیر").append(',')
+                                        .append(csvCell(q.modelLabel)).append('\n')
+                                }
+                                sharePlainText(context, "گزارش سؤال‌ها", sb.toString())
+                            },
+                            enabled = adminQuestions.isNotEmpty() && !busyAction
+                        ) {
+                            Text("خروجی CSV سؤال‌ها", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (questionsLoading) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(color = AdminTeal, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("در حال دریافت سؤال‌ها…", color = AdminMuted, fontSize = 13.sp)
+                        }
+                    } else if (adminQuestions.isEmpty()) {
+                        Text("سؤالی ثبت نشده است.", color = AdminMuted, fontSize = 13.sp)
+                    } else {
+                        for (q in adminQuestions) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "${if (q.name.isBlank()) "بدون نام" else q.name} (${q.code}) • ${formatTimestamp(q.createdAt)}",
+                                color = AdminMuted,
+                                fontSize = 11.sp
+                            )
+                            Text(
+                                "سؤال: ${q.question}",
+                                color = AdminInk,
+                                fontSize = 13.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "پاسخ: ${q.answer}",
+                                color = AdminTeal,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(22.dp))
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(18.dp),
@@ -423,12 +664,107 @@ fun AdminPanelScreen(
                     Text("+ افزودن", fontWeight = FontWeight.Bold)
                 }
             }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = { runTestModels(models, "basic") },
+                    enabled = !busyAction && models.isNotEmpty()
+                ) {
+                    Text("تست همهٔ مدل‌ها", fontWeight = FontWeight.Bold)
+                }
+                TextButton(
+                    onClick = { runTestModels(models, "prompt") },
+                    enabled = !busyAction && models.isNotEmpty()
+                ) {
+                    Text("تست پرامپت", fontWeight = FontWeight.Bold)
+                }
+            }
             Spacer(Modifier.height(4.dp))
             Text(
-                "کلید API فقط روی سرور نگهداری می‌شود و در برنامه ذخیره یا نمایش داده نمی‌شود.",
+                "کلید API فقط روی سرور نگهداری می‌شود و در برنامه ذخیره یا نمایش داده نمی‌شود. مدلی که خطا یا محدودیت بدهد موقتاً کنار گذاشته می‌شود و بعد از پایان مهلت دوباره امتحان می‌شود.",
                 color = AdminMuted,
                 fontSize = 12.sp
             )
+            if (testSummary != null) {
+                Spacer(Modifier.height(8.dp))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFEAF6F6)),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+                ) {
+                    Text(
+                        testSummary ?: "",
+                        color = AdminInk,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+            if (selectedModelIds.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF8E6)),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            "${selectedModelIds.size} مدل انتخاب شده است",
+                            fontWeight = FontWeight.ExtraBold,
+                            color = AdminInk,
+                            fontSize = 14.sp
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    val ids = selectedModelIds.toList()
+                                    runAction {
+                                        BackendApi.adminBulkModelAction(token, ids, "enable")
+                                        selectedModelIds = emptySet()
+                                    }
+                                },
+                                enabled = !busyAction
+                            ) { Text("فعال کردن", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                            TextButton(
+                                onClick = {
+                                    val ids = selectedModelIds.toList()
+                                    runAction {
+                                        BackendApi.adminBulkModelAction(token, ids, "disable")
+                                        selectedModelIds = emptySet()
+                                    }
+                                },
+                                enabled = !busyAction
+                            ) { Text("غیرفعال کردن", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                            TextButton(
+                                onClick = { showingBulkEdit = true },
+                                enabled = !busyAction
+                            ) { Text("ویرایش گروهی", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            TextButton(
+                                onClick = { bulkDeleteConfirm = true },
+                                enabled = !busyAction
+                            ) { Text("حذف", color = AdminRed, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                            TextButton(
+                                onClick = { selectedModelIds = emptySet() },
+                                enabled = !busyAction
+                            ) { Text("لغو انتخاب", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(8.dp))
 
             if (models.isEmpty()) {
@@ -439,14 +775,35 @@ fun AdminPanelScreen(
                 )
                 Spacer(Modifier.height(8.dp))
             } else {
+                val nowMs = System.currentTimeMillis()
                 for ((index, model) in models.withIndex()) {
                     val isEnabled = model.enabled
+                    val selected = model.id in selectedModelIds
+                    val cooling = model.cooldownUntil > nowMs
+                    val statusLabel = when {
+                        cooling -> "محدود تا ${remainingLabel(model.cooldownUntil)}"
+                        model.lastStatus == "ok" -> "سالم"
+                        model.lastStatus == "rate_limit" -> "محدودیت نرخ"
+                        model.lastStatus == "auth" -> "کلید نامعتبر"
+                        model.lastStatus == "timeout" -> "تایم‌اوت"
+                        model.lastStatus == "network" -> "خطای اتصال"
+                        model.lastStatus == "error" -> "خطا"
+                        else -> "تست نشده"
+                    }
+                    val statusColor = when {
+                        cooling -> Color(0xFFB26A00)
+                        model.lastStatus == "ok" -> Color(0xFF1B7F3B)
+                        model.lastStatus.isBlank() -> AdminMuted
+                        else -> AdminRed
+                    }
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 5.dp),
                         shape = RoundedCornerShape(18.dp),
-                        colors = CardDefaults.cardColors(containerColor = Color.White),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (selected) Color(0xFFFFFBF0) else Color.White
+                        ),
                         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
@@ -455,6 +812,14 @@ fun AdminPanelScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                Checkbox(
+                                    checked = selected,
+                                    onCheckedChange = {
+                                        selectedModelIds = if (selected) selectedModelIds - model.id
+                                        else selectedModelIds + model.id
+                                    },
+                                    enabled = !busyAction
+                                )
                                 Text(
                                     "${index + 1}. ${model.label}",
                                     fontWeight = FontWeight.Bold,
@@ -483,12 +848,47 @@ fun AdminPanelScreen(
                                 color = AdminMuted,
                                 fontSize = 12.sp
                             )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "وضعیت: $statusLabel" + if (model.lastLatencyMs > 0) " • ${model.lastLatencyMs} میلی‌ثانیه" else "",
+                                color = statusColor,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            if (model.useCount > 0 || model.failCount > 0) {
+                                Text(
+                                    "موفق: ${model.useCount} • ناموفق: ${model.failCount}",
+                                    color = AdminMuted,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            if (model.lastError.isNotBlank()) {
+                                Text(
+                                    "آخرین خطا: ${model.lastError}",
+                                    color = AdminRed,
+                                    fontSize = 11.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             Spacer(Modifier.height(8.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                TextButton(
+                                    onClick = { runTestModels(listOf(model), "basic") },
+                                    enabled = !busyAction
+                                ) {
+                                    Text("تست", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                }
+                                TextButton(
+                                    onClick = { copyingModel = model },
+                                    enabled = !busyAction
+                                ) {
+                                    Text("کپی با کلید", fontSize = 13.sp)
+                                }
                                 TextButton(
                                     onClick = {
                                         runAction {
@@ -503,6 +903,12 @@ fun AdminPanelScreen(
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 TextButton(
                                     onClick = {
                                         runAction {
@@ -523,12 +929,6 @@ fun AdminPanelScreen(
                                 ) {
                                     Text("پایین", fontSize = 12.sp)
                                 }
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
                                 TextButton(
                                     onClick = { editingModel = model },
                                     enabled = !busyAction
@@ -568,7 +968,7 @@ fun AdminPanelScreen(
 
         ServerBusyOverlay(
             info = if (busyAction) {
-                BusyInfo("در حال ارسال درخواست به سرور…", busyActionStartedAt)
+                BusyInfo(busyMessage, busyActionStartedAt)
             } else {
                 null
             }
@@ -674,6 +1074,456 @@ fun AdminPanelScreen(
             }
         )
     }
+    if (bulkDeleteConfirm) {
+        val ids = selectedModelIds.toList()
+        ConfirmDeleteDialog(
+            title = "حذف گروهی مدل‌ها",
+            message = "${ids.size} مدل انتخاب‌شده حذف شوند؟",
+            onDismiss = { bulkDeleteConfirm = false },
+            onConfirm = {
+                val err = perform {
+                    BackendApi.adminBulkModelAction(token, ids, "delete")
+                }
+                if (err == null) selectedModelIds = emptySet()
+                err
+            }
+        )
+    }
+    if (showingBulkEdit) {
+        val ids = selectedModelIds.toList()
+        BulkEditModelsDialog(
+            count = ids.size,
+            onDismiss = { showingBulkEdit = false },
+            onSave = { baseUrl, model ->
+                val err = perform {
+                    BackendApi.adminBulkModelAction(
+                        token,
+                        ids,
+                        "update",
+                        baseUrl = baseUrl.takeIf { it.isNotBlank() },
+                        model = model.takeIf { it.isNotBlank() }
+                    )
+                }
+                if (err == null) {
+                    selectedModelIds = emptySet()
+                    testSummary = "اطلاعات ${ids.size} مدل ویرایش شد."
+                }
+                err
+            }
+        )
+    }
+    copyingModel?.let { target ->
+        CopyModelDialog(
+            target = target,
+            onDismiss = { copyingModel = null },
+            onSave = { apiKey, label ->
+                perform {
+                    BackendApi.adminCopyModel(token, target.id, apiKey, label)
+                }
+            }
+        )
+    }
+    if (showChangePin) {
+        ChangePinDialog(
+            onDismiss = { showChangePin = false },
+            onSave = { newPin ->
+                perform {
+                    BackendApi.adminChangePin(token, newPin)
+                }
+            }
+        )
+    }
+    viewingHistory?.let { target ->
+        UserHistoryDialog(
+            token = token,
+            user = target,
+            onDismiss = { viewingHistory = null },
+            onAuthExpired = onAuthExpired
+        )
+    }
+    promptTestResults?.let { results ->
+        PromptTestResultsDialog(
+            results = results,
+            onDismiss = { promptTestResults = null }
+        )
+    }
+}
+
+private fun remainingLabel(until: Long): String {
+    val sec = ((until - System.currentTimeMillis() + 999) / 1000).coerceAtLeast(1)
+    return if (sec >= 60) "${(sec + 59) / 60} دقیقه" else "$sec ثانیه"
+}
+
+private fun csvCell(value: String): String = "\"" + value.replace("\"", "\"\"") + "\""
+
+@Composable
+private fun BulkEditModelsDialog(
+    count: Int,
+    onDismiss: () -> Unit,
+    onSave: suspend (baseUrl: String, model: String) -> String?
+) {
+    val scope = rememberCoroutineScope()
+    var baseUrl by remember { mutableStateOf("") }
+    var model by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    var savingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = {
+            Text(
+                "ویرایش گروهی $count مدل",
+                fontWeight = FontWeight.ExtraBold,
+                color = AdminInk,
+                fontSize = 18.sp
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    "فیلدهایی را که می‌خواهید برای همهٔ مدل‌های انتخاب‌شده تغییر کنند پر کنید؛ فیلد خالی بدون تغییر می‌ماند.",
+                    color = AdminMuted,
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = { baseUrl = it; error = null },
+                    label = { Text("آدرس Base URL جدید (اختیاری)") },
+                    singleLine = true,
+                    enabled = !saving,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = model,
+                    onValueChange = { model = it; error = null },
+                    label = { Text("شناسهٔ مدل جدید (اختیاری)") },
+                    singleLine = true,
+                    enabled = !saving,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (error != null) {
+                    Text(error ?: "", color = AdminRed, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                }
+                if (saving) ServerWaitTimerLine(startedAt = savingStartedAt)
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !saving,
+                onClick = {
+                    val url = baseUrl.trim()
+                    val m = model.trim()
+                    when {
+                        url.isBlank() && m.isBlank() -> error = "حداقل یکی از فیلدها را وارد کنید."
+                        url.isNotBlank() && !url.startsWith("http://") && !url.startsWith("https://") ->
+                            error = "آدرس API باید با http:// یا https:// شروع شود."
+                        else -> {
+                            scope.launch {
+                                saving = true
+                                savingStartedAt = SystemClock.elapsedRealtime()
+                                val result = onSave(url, m)
+                                saving = false
+                                if (result != null) error = result else onDismiss()
+                            }
+                        }
+                    }
+                }
+            ) {
+                if (saving) CircularProgressIndicator(modifier = Modifier.size(18.dp), color = AdminTeal, strokeWidth = 2.dp)
+                else Text("ذخیره", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !saving) { Text("انصراف") }
+        }
+    )
+}
+
+@Composable
+private fun CopyModelDialog(
+    target: AiModelConfig,
+    onDismiss: () -> Unit,
+    onSave: suspend (apiKey: String, label: String) -> String?
+) {
+    val scope = rememberCoroutineScope()
+    var label by remember { mutableStateOf("") }
+    var apiKey by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    var savingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = {
+            Text(
+                "کپی مدل با کلید جدید",
+                fontWeight = FontWeight.ExtraBold,
+                color = AdminInk,
+                fontSize = 18.sp
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    "یک کپی از «${target.label}» با همان آدرس و مدل ساخته می‌شود اما با کلید API جدید.",
+                    color = AdminMuted,
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it; error = null },
+                    label = { Text("نام نمایشی (اختیاری)") },
+                    singleLine = true,
+                    enabled = !saving,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it; error = null },
+                    label = { Text("کلید API جدید") },
+                    singleLine = true,
+                    enabled = !saving,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (error != null) Text(error ?: "", color = AdminRed, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                if (saving) ServerWaitTimerLine(startedAt = savingStartedAt)
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !saving,
+                onClick = {
+                    if (apiKey.trim().isBlank()) error = "کلید API جدید را وارد کنید."
+                    else {
+                        scope.launch {
+                            saving = true
+                            savingStartedAt = SystemClock.elapsedRealtime()
+                            val result = onSave(apiKey.trim(), label.trim())
+                            saving = false
+                            if (result != null) error = result else onDismiss()
+                        }
+                    }
+                }
+            ) {
+                if (saving) CircularProgressIndicator(modifier = Modifier.size(18.dp), color = AdminTeal, strokeWidth = 2.dp)
+                else Text("ذخیره", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !saving) { Text("انصراف") }
+        }
+    )
+}
+
+@Composable
+private fun ChangePinDialog(
+    onDismiss: () -> Unit,
+    onSave: suspend (newPin: String) -> String?
+) {
+    val scope = rememberCoroutineScope()
+    var newPin by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    var savingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = {
+            Text("تغییر رمز مدیر", fontWeight = FontWeight.ExtraBold, color = AdminInk, fontSize = 18.sp)
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "رمز جدید ۴ تا ۱۶ رقم باشد و از دفعهٔ بعد برای ورود مدیر استفاده می‌شود.",
+                    color = AdminMuted,
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = newPin,
+                    onValueChange = { newPin = it.filter { ch -> ch.isDigit() }.take(16); error = null },
+                    label = { Text("رمز جدید") },
+                    singleLine = true,
+                    enabled = !saving,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = confirmPin,
+                    onValueChange = { confirmPin = it.filter { ch -> ch.isDigit() }.take(16); error = null },
+                    label = { Text("تکرار رمز جدید") },
+                    singleLine = true,
+                    enabled = !saving,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (error != null) Text(error ?: "", color = AdminRed, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                if (saving) ServerWaitTimerLine(startedAt = savingStartedAt)
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !saving,
+                onClick = {
+                    when {
+                        newPin.length < 4 -> error = "رمز جدید باید حداقل ۴ رقم باشد."
+                        newPin != confirmPin -> error = "تکرار رمز با رمز جدید یکسان نیست."
+                        else -> {
+                            scope.launch {
+                                saving = true
+                                savingStartedAt = SystemClock.elapsedRealtime()
+                                val result = onSave(newPin)
+                                saving = false
+                                if (result != null) error = result else onDismiss()
+                            }
+                        }
+                    }
+                }
+            ) {
+                if (saving) CircularProgressIndicator(modifier = Modifier.size(18.dp), color = AdminTeal, strokeWidth = 2.dp)
+                else Text("ذخیره", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !saving) { Text("انصراف") }
+        }
+    )
+}
+
+@Composable
+private fun UserHistoryDialog(
+    token: String,
+    user: AppUser,
+    onDismiss: () -> Unit,
+    onAuthExpired: () -> Unit
+) {
+    val context = LocalContext.current
+    var items by remember { mutableStateOf<List<HistoryItem>>(emptyList()) }
+    var query by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(user.code) {
+        loading = true
+        try {
+            items = BackendApi.adminListQuestions(token, code = user.code, limit = 100)
+        } catch (e: ApiException) {
+            if (e.statusCode == 401) {
+                onAuthExpired()
+                onDismiss()
+            } else error = e.message ?: "دریافت سابقه ناموفق بود."
+        } catch (e: Exception) {
+            error = e.message ?: "دریافت سابقه ناموفق بود."
+        } finally {
+            loading = false
+        }
+    }
+
+    val filtered = items.filter { item ->
+        val q = query.trim()
+        q.isEmpty() || item.question.contains(q, ignoreCase = true) || item.answer.contains(q, ignoreCase = true)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                "سابقهٔ سؤال‌های ${if (user.name.isBlank()) user.code else user.name}",
+                fontWeight = FontWeight.ExtraBold,
+                color = AdminInk,
+                fontSize = 17.sp
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text("جستجو در این سابقه") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (loading) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), color = AdminTeal, strokeWidth = 2.dp)
+                        Text("در حال دریافت سابقه…", color = AdminMuted, fontSize = 13.sp)
+                    }
+                }
+                if (error != null) Text(error ?: "", color = AdminRed, fontSize = 13.sp)
+                if (!loading && error == null && filtered.isEmpty()) {
+                    Text("سؤالی ثبت نشده است.", color = AdminMuted, fontSize = 13.sp)
+                }
+                for (item in filtered) {
+                    Text(formatTimestamp(item.createdAt), color = AdminMuted, fontSize = 11.sp)
+                    Text("سؤال: ${item.question}", color = AdminInk, fontSize = 13.sp)
+                    Text("پاسخ: ${item.answer}", color = AdminTeal, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Row {
+                        TextButton(onClick = { copyPlainText(context, "پاسخ", item.answer) }) {
+                            Text("کپی", fontSize = 12.sp)
+                        }
+                        TextButton(onClick = {
+                            sharePlainText(context, "سؤال و پاسخ", "سؤال:\n${item.question}\n\nپاسخ:\n${item.answer}")
+                        }) {
+                            Text("اشتراک", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("بستن", fontWeight = FontWeight.Bold) }
+        }
+    )
+}
+
+@Composable
+private fun PromptTestResultsDialog(
+    results: List<Pair<String, ModelTestResult>>,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text("نتیجهٔ تست پرامپت", fontWeight = FontWeight.ExtraBold, color = AdminInk, fontSize = 18.sp)
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (results.isEmpty()) Text("نتیجه‌ای دریافت نشد.", color = AdminMuted)
+                for ((label, result) in results) {
+                    Text(
+                        label + if (result.success) " ✅ (${result.latencyMs} میلی‌ثانیه)" else " ❌ (${result.latencyMs} میلی‌ثانیه)",
+                        fontWeight = FontWeight.Bold,
+                        color = if (result.success) Color(0xFF1B7F3B) else AdminRed,
+                        fontSize = 14.sp
+                    )
+                    Text(
+                        if (result.success) "پاسخ: ${result.answer}" else "خطا: ${result.error}",
+                        color = AdminInk,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("بستن", fontWeight = FontWeight.Bold) }
+        }
+    )
 }
 
 @Composable

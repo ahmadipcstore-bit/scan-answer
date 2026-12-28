@@ -1,7 +1,7 @@
 {
-  "versionCode": 23,
-  "versionName": "0.16.1",
-  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.16.1/ScanAnswer-v0.16.1-release.apk",
-  "sha256": "9726b5fa52c246b139d74f2a587a4e05986a07f71d3954d519f9d12c73924c2f",
-  "notes": "نسخهٔ ۰.۱۶.۱ — افزودن گروهی چند کلید API در یک فرم برای سرویس‌هایی که آدرس و نام مدل ثابت دارند؛ برای هر کلید یک مدل جداگانه ساخته می‌شود تا در صورت خطا یا محدودیت نرخ، کلید بعدی امتحان شود."
+  "versionCode": 24,
+  "versionName": "0.17.0",
+  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.17.0/ScanAnswer-v0.17.0-release.apk",
+  "sha256": "35208f3d351e69059d9d103fba6acda8230bd65afba471a9c1eb0ca74bd89802",
+  "notes": "نسخهٔ ۰.۱۷.۰ — تست تک‌تک و گروهی مدل‌ها با نمایش خطا و تأخیر، مدیریت هوشمند خطای ۴۲۹ و وضعیت زندهٔ مدل‌ها، عملیات گروهی روی مدل‌ها و کپی مدل با کلید جدید، گزارش کاربران و سؤال‌ها با جستجو و خروجی CSV، تغییر رمز مدیر، تاریخچهٔ سؤال‌ها در برنامه با کپی/اشتراک‌گذاری، کش پاسخ سؤال‌های تکراری و ذخیرهٔ خودکار متن OCR."
 }

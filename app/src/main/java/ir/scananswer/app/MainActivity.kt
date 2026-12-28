@@ -1,7 +1,10 @@
 package ir.scananswer.app
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -110,6 +113,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private val Teal = Color(0xFF0AA6A6)
 private val Blue = Color(0xFF1287C9)
@@ -143,7 +149,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Screen { Login, Home, Camera, Crop, Preview, Admin }
+private enum class Screen { Login, Home, History, Camera, Crop, Preview, Admin }
 
 private val BouncySpring = spring<Float>(
     dampingRatio = 0.38f,
@@ -456,9 +462,14 @@ private fun ScanAnswerApp() {
         enabled = screen == Screen.Camera ||
             screen == Screen.Crop ||
             screen == Screen.Preview ||
-            screen == Screen.Admin
+            screen == Screen.Admin ||
+            screen == Screen.History
     ) {
         when (screen) {
+            Screen.History -> {
+                errorText = null
+                screen = Screen.Home
+            }
             Screen.Camera -> {
                 errorText = null
                 screen = Screen.Home
@@ -510,6 +521,7 @@ private fun ScanAnswerApp() {
                         session = current,
                         errorText = errorText,
                         onScan = { openCamera() },
+                        onHistory = { screen = Screen.History },
                         onAdmin = { screen = Screen.Admin },
                         onLogout = {
                             val oldToken = authToken
@@ -522,6 +534,24 @@ private fun ScanAnswerApp() {
                                     }
                                 }
                             }
+                        }
+                    )
+                }
+            }
+
+            Screen.History -> {
+                val token = authToken
+                if (token.isNullOrBlank()) {
+                    screen = Screen.Login
+                } else {
+                    HistoryScreen(
+                        token = token,
+                        onBack = {
+                            errorText = null
+                            screen = Screen.Home
+                        },
+                        onAuthExpired = {
+                            endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
                         }
                     )
                 }
@@ -757,6 +787,7 @@ private fun HomeScreen(
     session: Session,
     errorText: String?,
     onScan: () -> Unit,
+    onHistory: () -> Unit,
     onAdmin: () -> Unit,
     onLogout: () -> Unit
 ) {
@@ -933,6 +964,17 @@ private fun HomeScreen(
                 )
             }
         }
+
+        Spacer(Modifier.height(16.dp))
+        OutlinedButton(
+            onClick = onHistory,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp),
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Text("تاریخچهٔ سؤال‌ها", color = Ink, fontWeight = FontWeight.Bold)
+        }
     }
 }
 
@@ -960,6 +1002,11 @@ private fun PreviewScreen(
             rotated.asImageBitmap()
         }
     }
+    val previewContext = LocalContext.current
+    val previewPrefs = remember {
+        previewContext.applicationContext.getSharedPreferences("scan_answer_prefs", Context.MODE_PRIVATE)
+    }
+    val draftKey = remember(uri) { "ocr_draft_" + uri.hashCode() }
     var ocrText by remember(uri) { mutableStateOf<String?>(null) }
     var editableText by remember(uri) { mutableStateOf("") }
     var ocrDone by remember(uri) { mutableStateOf(false) }
@@ -971,7 +1018,8 @@ private fun PreviewScreen(
         try {
             val result = onOcr(uri)
             ocrText = result.text
-            editableText = result.text
+            val savedDraft = previewPrefs.getString(draftKey, null)
+            editableText = if (!savedDraft.isNullOrEmpty()) savedDraft else result.text
             displayRotation = result.rotationDegrees
         } catch (e: Exception) {
             ocrError = "خواندن متن روی گوشی ناموفق بود: ${e.message ?: "خطای نامشخص"}"
@@ -1121,6 +1169,31 @@ private fun PreviewScreen(
                                         )
                                     }
                                 }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            copyPlainText(previewContext, "پاسخ", answer.orEmpty())
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(14.dp)
+                                    ) {
+                                        Text("کپی پاسخ", fontWeight = FontWeight.Bold)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            sharePlainText(previewContext, "اشتراک‌گذاری پاسخ", answer.orEmpty())
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(14.dp)
+                                    ) {
+                                        Text("اشتراک‌گذاری", fontWeight = FontWeight.Bold)
+                                    }
+                                }
                             }
                         }
 
@@ -1216,7 +1289,10 @@ private fun PreviewScreen(
                             }
                             OutlinedTextField(
                                 value = editableText,
-                                onValueChange = { editableText = it },
+                                onValueChange = {
+                                    editableText = it
+                                    previewPrefs.edit().putString(draftKey, it).apply()
+                                },
                                 modifier = Modifier.fillMaxWidth(),
                                 enabled = !sending,
                                 placeholder = {
@@ -1234,6 +1310,17 @@ private fun PreviewScreen(
                                 minLines = 4,
                                 maxLines = 12
                             )
+                            if (ocrText != null && editableText != ocrText) {
+                                TextButton(
+                                    onClick = {
+                                        editableText = ocrText.orEmpty()
+                                        previewPrefs.edit().putString(draftKey, editableText).apply()
+                                    },
+                                    enabled = !sending
+                                ) {
+                                    Text("بازگردانی به متن اصلی OCR", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
                 }
@@ -1272,6 +1359,158 @@ private fun PreviewScreen(
             }
         }
     }
+}
+
+@Composable
+private fun HistoryScreen(
+    token: String,
+    onBack: () -> Unit,
+    onAuthExpired: () -> Unit
+) {
+    val context = LocalContext.current
+    var items by remember { mutableStateOf<List<HistoryItem>>(emptyList()) }
+    var query by remember { mutableStateOf("") }
+    var reload by remember { mutableStateOf(0) }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(reload) {
+        loading = true
+        error = null
+        try {
+            items = BackendApi.history(token, query.trim())
+        } catch (e: ApiException) {
+            if (e.statusCode == 401) onAuthExpired()
+            else error = e.message ?: "دریافت تاریخچه ناموفق بود."
+        } catch (e: Exception) {
+            error = e.message ?: "دریافت تاریخچه ناموفق بود."
+        } finally {
+            loading = false
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(PageBackground)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 22.dp, vertical = 20.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(onClick = onBack) { Text("بازگشت", fontWeight = FontWeight.Bold) }
+            Text(
+                "تاریخچهٔ سؤال‌ها",
+                fontSize = 23.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = Ink,
+                modifier = Modifier.padding(start = 6.dp)
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                label = { Text("جستجو در سؤال‌ها و پاسخ‌ها") },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(14.dp)
+            )
+            TextButton(
+                onClick = { reload += 1 },
+                enabled = !loading
+            ) {
+                Text("جستجو", fontWeight = FontWeight.Bold)
+            }
+        }
+        if (loading) {
+            Spacer(Modifier.height(18.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                CircularProgressIndicator(color = Teal, modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                Text("در حال دریافت تاریخچه…", color = Muted)
+            }
+        }
+        if (error != null) {
+            Spacer(Modifier.height(12.dp))
+            Text(error ?: "", color = Color(0xFFC62828), fontWeight = FontWeight.SemiBold)
+            TextButton(onClick = { reload += 1 }) { Text("تلاش دوباره") }
+        }
+        if (!loading && error == null && items.isEmpty()) {
+            Spacer(Modifier.height(20.dp))
+            Text("هنوز سؤالی ثبت نشده است.", color = Muted)
+        }
+        Spacer(Modifier.height(10.dp))
+        for (item in items) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        formatTimestamp(item.createdAt),
+                        color = Muted,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text("سؤال", color = Teal, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(item.question, color = Ink, fontSize = 15.sp, lineHeight = 24.sp)
+                    Spacer(Modifier.height(8.dp))
+                    Text("پاسخ", color = Teal, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(
+                        item.answer,
+                        color = Ink,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = 30.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(onClick = {
+                            copyPlainText(context, "پاسخ", item.answer)
+                        }) { Text("کپی پاسخ", fontSize = 13.sp) }
+                        TextButton(onClick = {
+                            sharePlainText(
+                                context,
+                                "اشتراک‌گذاری",
+                                "سؤال:\n${item.question}\n\nپاسخ:\n${item.answer}"
+                            )
+                        }) { Text("اشتراک‌گذاری", fontSize = 13.sp) }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+    }
+}
+
+internal fun sharePlainText(context: Context, title: String, text: String) {
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_SUBJECT, title)
+        putExtra(Intent.EXTRA_TEXT, text)
+    }
+    context.startActivity(Intent.createChooser(send, title))
+}
+
+internal fun copyPlainText(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+internal fun formatTimestamp(ms: Long): String {
+    if (ms <= 0) return "بدون تاریخ"
+    return SimpleDateFormat("yyyy/MM/dd HH:mm", Locale("fa", "IR")).format(Date(ms))
 }
 
 @Composable

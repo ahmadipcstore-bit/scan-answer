@@ -41,7 +41,9 @@ data class AppUser(
     val code: String,
     val name: String,
     val quotaTotal: Int,
-    val used: Int
+    val used: Int,
+    val questionCount: Int = 0,
+    val lastUsedAt: Long = 0
 ) {
     val remaining: Int get() = (quotaTotal - used).coerceAtLeast(0)
 }
@@ -54,12 +56,41 @@ data class AiModelConfig(
     val model: String,
     val systemPrompt: String,
     val enabled: Boolean = true,
-    val hasApiKey: Boolean = false
+    val hasApiKey: Boolean = false,
+    val lastStatus: String = "",
+    val lastError: String = "",
+    val lastLatencyMs: Int = 0,
+    val lastTestedAt: Long = 0,
+    val lastUsedAt: Long = 0,
+    val cooldownUntil: Long = 0,
+    val useCount: Int = 0,
+    val failCount: Int = 0
 )
 
 data class AskResult(
     val answer: String,
-    val quotaRemaining: Int
+    val quotaRemaining: Int,
+    val cached: Boolean = false
+)
+
+data class HistoryItem(
+    val id: String,
+    val code: String = "",
+    val name: String = "",
+    val question: String,
+    val answer: String,
+    val cached: Boolean = false,
+    val modelLabel: String = "",
+    val createdAt: Long = 0
+)
+
+data class ModelTestResult(
+    val success: Boolean,
+    val latencyMs: Int,
+    val answer: String,
+    val status: String,
+    val error: String,
+    val retryAfterMs: Long = 0
 )
 
 class ApiException(message: String, val statusCode: Int = 0) : Exception(message)
@@ -140,8 +171,16 @@ object BackendApi {
         )
         return AskResult(
             answer = data.optString("answer"),
-            quotaRemaining = data.optInt("quotaRemaining", 0)
+            quotaRemaining = data.optInt("quotaRemaining", 0),
+            cached = data.optBoolean("cached", false)
         )
+    }
+
+    suspend fun history(token: String, query: String = "", limit: Int = 60): List<HistoryItem> {
+        val path = "/api/history?limit=$limit" +
+            if (query.isNotBlank()) "&q=${encode(query.trim())}" else ""
+        val data = request("GET", path, token = token)
+        return parseArray(data.optJSONArray("questions")) { parseQuestion(it) }
     }
 
     // ---- admin -----------------------------------------------------------
@@ -290,6 +329,76 @@ object BackendApi {
         request("DELETE", "/api/admin/models/${encode(id)}", token = token)
     }
 
+    suspend fun adminTestModel(token: String, id: String, mode: String): ModelTestResult {
+        val data = request(
+            "POST",
+            "/api/admin/models/${encode(id)}/test",
+            token = token,
+            body = JSONObject().put("mode", mode)
+        )
+        val r = data.optJSONObject("result") ?: JSONObject()
+        return ModelTestResult(
+            success = r.optBoolean("success", false),
+            latencyMs = r.optInt("latencyMs", 0),
+            answer = r.optString("answer"),
+            status = r.optString("status"),
+            error = r.optString("error"),
+            retryAfterMs = r.optLong("retryAfterMs", 0)
+        )
+    }
+
+    suspend fun adminBulkModelAction(
+        token: String,
+        ids: List<String>,
+        action: String,
+        baseUrl: String? = null,
+        model: String? = null
+    ) {
+        val body = JSONObject()
+            .put("ids", JSONArray(ids))
+            .put("action", action)
+        if (baseUrl != null) body.put("baseUrl", baseUrl)
+        if (model != null) body.put("model", model)
+        request("POST", "/api/admin/models/bulk-action", token = token, body = body)
+    }
+
+    suspend fun adminCopyModel(
+        token: String,
+        id: String,
+        apiKey: String,
+        label: String
+    ): AiModelConfig {
+        val data = request(
+            "POST",
+            "/api/admin/models/${encode(id)}/copy",
+            token = token,
+            body = JSONObject().put("apiKey", apiKey).put("label", label)
+        )
+        return parseModel(data.getJSONObject("model"))
+    }
+
+    suspend fun adminListQuestions(
+        token: String,
+        code: String = "",
+        query: String = "",
+        limit: Int = 100
+    ): List<HistoryItem> {
+        val sb = StringBuilder("/api/admin/questions?limit=$limit")
+        if (code.isNotBlank()) sb.append("&code=${encode(code)}")
+        if (query.isNotBlank()) sb.append("&q=${encode(query.trim())}")
+        val data = request("GET", sb.toString(), token = token)
+        return parseArray(data.optJSONArray("questions")) { parseQuestion(it) }
+    }
+
+    suspend fun adminChangePin(token: String, newPin: String) {
+        request(
+            "PUT",
+            "/api/admin/settings/pin",
+            token = token,
+            body = JSONObject().put("newPin", newPin)
+        )
+    }
+
     // ---- transport -------------------------------------------------------
 
     private suspend fun request(
@@ -390,7 +499,9 @@ object BackendApi {
             code = o.optString("code"),
             name = o.optString("name"),
             quotaTotal = total,
-            used = total - remaining
+            used = total - remaining,
+            questionCount = o.optInt("questionCount", 0),
+            lastUsedAt = o.optLong("lastUsedAt", 0)
         )
     }
 
@@ -402,7 +513,26 @@ object BackendApi {
         model = o.optString("model"),
         systemPrompt = o.optString("systemPrompt"),
         enabled = o.optBoolean("enabled", true),
-        hasApiKey = o.optBoolean("hasApiKey", false)
+        hasApiKey = o.optBoolean("hasApiKey", false),
+        lastStatus = o.optString("lastStatus"),
+        lastError = o.optString("lastError"),
+        lastLatencyMs = o.optInt("lastLatencyMs", 0),
+        lastTestedAt = o.optLong("lastTestedAt", 0),
+        lastUsedAt = o.optLong("lastUsedAt", 0),
+        cooldownUntil = o.optLong("cooldownUntil", 0),
+        useCount = o.optInt("useCount", 0),
+        failCount = o.optInt("failCount", 0)
+    )
+
+    private fun parseQuestion(o: JSONObject): HistoryItem = HistoryItem(
+        id = o.optString("id"),
+        code = o.optString("code"),
+        name = o.optString("name"),
+        question = o.optString("question"),
+        answer = o.optString("answer"),
+        cached = o.optBoolean("cached", false),
+        modelLabel = o.optString("modelLabel"),
+        createdAt = o.optLong("createdAt", 0)
     )
 
     private fun <T> parseArray(array: JSONArray?, mapper: (JSONObject) -> T): List<T> {

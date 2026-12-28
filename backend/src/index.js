@@ -4,6 +4,11 @@ const UPDATE_MANIFEST_URLS = [
   'https://raw.githubusercontent.com/ahmadipcstore-bit/scan-answer/main/update.json',
   'https://cdn.jsdelivr.net/gh/ahmadipcstore-bit/scan-answer@main/update.json',
 ];
+const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SAMPLE_PROMPT_QUESTION =
+  'سؤال تست چهارگزینه‌ای:\n' +
+  'کدام نرم‌افزار برای ویرایش تصویر است؟\n' +
+  '۱) فتوشاپ\n۲) اکسل\n۳) ورد\n۴) پاورپوینت';
 const DEFAULT_SYSTEM_PROMPT =
   'برات یه سوال میفرستم از حوضه طراحی چهره ، طراحی با نرم افزار، کامپیوتر، فتوشاپ، ایلوستریتور، ورد ، اکسل و هر برنامه اداری و تخصصی طراحی دیگه ، ' +
   'سوال به صورت چهار گزینه ای هستش اما ممکنه حروف اضافه و غلط املایی زیادی داشته باشه ، سعی کن خودت پیش‌بینی کنی که چه چیزی اشتباه نوشته شده ، ' +
@@ -40,6 +45,9 @@ export default {
       }
       if (path === 'ask' && request.method === 'POST') {
         return await handleAsk(request, env);
+      }
+      if (path === 'history' && request.method === 'GET') {
+        return await handleHistory(request, env);
       }
       if (path === 'update' && request.method === 'GET') {
         return await handleUpdate(request);
@@ -92,6 +100,15 @@ class HttpError extends Error {
   constructor(message, status = 400) {
     super(message);
     this.status = status;
+  }
+}
+
+class AiError extends Error {
+  constructor(message, kind = 'error', statusCode = 0, retryAfterMs = 0) {
+    super(message);
+    this.kind = kind;
+    this.statusCode = statusCode;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -193,6 +210,8 @@ function normalizeUser(row) {
     name: String(row.name || ''),
     quotaTotal,
     quotaRemaining: Math.max(0, quotaTotal - used),
+    questionCount: Math.max(0, Number(row.question_count) || 0),
+    lastUsedAt: Math.max(0, Number(row.last_question_at) || 0),
   };
 }
 
@@ -205,6 +224,14 @@ function publicModel(row) {
     systemPrompt: String(row.system_prompt || ''),
     enabled: Number(row.enabled) === 1,
     hasApiKey: !!String(row.api_key_enc || ''),
+    lastStatus: String(row.last_status || ''),
+    lastError: String(row.last_error || ''),
+    lastLatencyMs: Math.max(0, Number(row.last_latency_ms) || 0),
+    lastTestedAt: Math.max(0, Number(row.last_tested_at) || 0),
+    lastUsedAt: Math.max(0, Number(row.last_used_at) || 0),
+    cooldownUntil: Math.max(0, Number(row.cooldown_until) || 0),
+    useCount: Math.max(0, Number(row.use_count) || 0),
+    failCount: Math.max(0, Number(row.fail_count) || 0),
   };
 }
 
@@ -294,6 +321,27 @@ async function requireAdmin(request, env) {
   return auth;
 }
 
+async function verifyAdminPin(env, pin) {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT value FROM settings WHERE key = 'admin_pin_verifier'"
+    ).first();
+    const stored = String((row && row.value) || '');
+    if (stored) {
+      const idx = stored.indexOf(':');
+      if (idx > 0) {
+        const salt = stored.slice(0, idx);
+        const hash = stored.slice(idx + 1);
+        const actual = await sha256Hex(`${salt}:${pin}`);
+        return safeEqual(actual, hash);
+      }
+    }
+  } catch (_) {
+    // Fall back to the environment secret when the settings table is unavailable.
+  }
+  return !!env.ADMIN_PIN && safeEqual(pin, env.ADMIN_PIN);
+}
+
 async function handleLogin(request, env) {
   try {
     const body = await readJson(request);
@@ -303,7 +351,7 @@ async function handleLogin(request, env) {
     if (code === ADMIN_NATIONAL_CODE) {
       const pin = String(body.pin ?? '').trim();
       if (!pin) return fail('رمز مدیر را وارد کنید.', 400);
-      if (!env.ADMIN_PIN || !safeEqual(pin, env.ADMIN_PIN)) {
+      if (!(await verifyAdminPin(env, pin))) {
         return fail('رمز مدیر نادرست است.', 401);
       }
       const token = await createSession(env, ADMIN_NATIONAL_CODE, true);
@@ -364,6 +412,144 @@ async function handleMe(request, env) {
   }
 }
 
+async function handleHistory(request, env) {
+  try {
+    const auth = await requireAuth(request, env);
+    const url = new URL(request.url);
+    const q = String(url.searchParams.get('q') || '').trim();
+    const limit = clampLimit(url.searchParams.get('limit'), 60, 100);
+    const like = `%${q}%`;
+    const rows = q
+      ? await env.DB.prepare(
+          'SELECT id, code, question, answer, cached, model_label, created_at FROM questions WHERE code = ? AND (question LIKE ? OR answer LIKE ?) ORDER BY created_at DESC LIMIT ?'
+        )
+          .bind(auth.nationalCode, like, like, limit)
+          .all()
+      : await env.DB.prepare(
+          'SELECT id, code, question, answer, cached, model_label, created_at FROM questions WHERE code = ? ORDER BY created_at DESC LIMIT ?'
+        )
+          .bind(auth.nationalCode, limit)
+          .all();
+    return ok({ questions: (rows.results || []).map(publicQuestion) });
+  } catch (err) {
+    const parsed = parseHttpError(err, 500);
+    return fail(parsed.message, parsed.status);
+  }
+}
+
+function clampLimit(raw, fallback, max) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(max, Math.floor(n));
+}
+
+function publicQuestion(row) {
+  return {
+    id: String(row.id),
+    code: String(row.code || ''),
+    name: String(row.name || ''),
+    question: String(row.question || ''),
+    answer: String(row.answer || ''),
+    cached: Number(row.cached) === 1,
+    modelLabel: String(row.model_label || ''),
+    createdAt: Number(row.created_at) || 0,
+  };
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeQuestion(text) {
+  return String(text || '')
+    .replace(/[\u064A\u0649]/g, 'ی')
+    .replace(/\u0643/g, 'ک')
+    .replace(/[\u200C\u200E\u200F]/g, ' ')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseRetryAfterMs(headerValue, rawBody) {
+  let ms = 0;
+  const header = String(headerValue || '').trim();
+  if (header) {
+    const sec = Number(header);
+    if (Number.isFinite(sec) && sec > 0) ms = sec * 1000;
+    else {
+      const when = Date.parse(header);
+      if (Number.isFinite(when)) ms = Math.max(0, when - Date.now());
+    }
+  }
+  if (!ms && rawBody) {
+    const body = String(rawBody);
+    const minMatch = body.match(/(\d+)\s*(?:min|mins|minute|minutes)\b/i);
+    const secMatch = body.match(/(\d+)\s*(?:s\b|sec|secs|second|seconds)\b/i) ||
+      body.match(/in\s+(\d+)\s*(?:["']|$)/i);
+    const retryField = body.match(/["']retry_after["']\s*:\s*(\d+)/i);
+    if (retryField) ms = Number(retryField[1]) * 1000;
+    else if (minMatch || secMatch) {
+      ms = ((minMatch ? Number(minMatch[1]) : 0) * 60 + (secMatch ? Number(secMatch[1]) : 0)) * 1000;
+    }
+  }
+  if (ms > 0) ms = Math.min(ms, 30 * 60 * 1000);
+  return ms;
+}
+
+function cooldownForAiError(err) {
+  if (!err) return 30_000;
+  if (err.kind === 'rate_limit') {
+    return Math.min(30 * 60 * 1000, Math.max(5_000, Number(err.retryAfterMs) || 60_000));
+  }
+  if (err.kind === 'auth') return 10 * 60 * 1000;
+  return 30_000;
+}
+
+async function updateModelSuccess(env, modelId, latencyMs, isTest = false) {
+  const now = Date.now();
+  try {
+    if (isTest) {
+      await env.DB.prepare(
+        'UPDATE models SET cooldown_until = 0, last_status = ?, last_error = ?, last_latency_ms = ?, last_tested_at = ?, use_count = use_count + 1 WHERE id = ?'
+      )
+        .bind('ok', '', latencyMs, now, modelId)
+        .run();
+    } else {
+      await env.DB.prepare(
+        'UPDATE models SET cooldown_until = 0, last_status = ?, last_error = ?, last_latency_ms = ?, last_used_at = ?, use_count = use_count + 1 WHERE id = ?'
+      )
+        .bind('ok', '', latencyMs, now, modelId)
+        .run();
+    }
+  } catch (err) {
+    console.warn('updateModelSuccess failed:', err && err.message ? err.message : err);
+  }
+}
+
+async function updateModelFailure(env, modelId, err, latencyMs, isTest = false) {
+  const now = Date.now();
+  const kind = (err && err.kind) || 'error';
+  const message = String((err && err.message) || 'خطای نامشخص').slice(0, 300);
+  const cooldownUntil = now + cooldownForAiError(err);
+  try {
+    if (isTest) {
+      await env.DB.prepare(
+        'UPDATE models SET cooldown_until = ?, last_status = ?, last_error = ?, last_latency_ms = ?, last_tested_at = ?, fail_count = fail_count + 1 WHERE id = ?'
+      )
+        .bind(cooldownUntil, kind, message, latencyMs, now, modelId)
+        .run();
+    } else {
+      await env.DB.prepare(
+        'UPDATE models SET cooldown_until = ?, last_status = ?, last_error = ?, last_latency_ms = ?, last_used_at = ?, fail_count = fail_count + 1 WHERE id = ?'
+      )
+        .bind(cooldownUntil, kind, message, latencyMs, now, modelId)
+        .run();
+    }
+  } catch (e) {
+    console.warn('updateModelFailure failed:', e && e.message ? e.message : e);
+  }
+}
+
 async function handleAsk(request, env) {
   try {
     const auth = await requireAuth(request, env);
@@ -377,34 +563,80 @@ async function handleAsk(request, env) {
       if (remaining <= 0) return fail('سهمیه شما تمام شده است.', 403);
     }
 
-    const rows = await env.DB.prepare(
+    const modelsRows = await env.DB.prepare(
       'SELECT * FROM models WHERE enabled = 1 ORDER BY position ASC, created_at ASC'
     ).all();
-    const models = rows.results || [];
+    const models = modelsRows.results || [];
     if (models.length === 0) {
       if (auth.isAdmin) return fail('هنوز هیچ مدلی اضافه یا فعال نشده است.', 503);
       return fail('هنوز هیچ سرویسی توسط مدیر فعال نشده است. لطفاً با مدیر تماس بگیرید.', 503);
     }
 
+    const now = Date.now();
+    const cacheKey = await sha256Hex(normalizeQuestion(text));
+    const cached = await env.DB.prepare(
+      'SELECT * FROM answer_cache WHERE key = ? AND created_at >= ?'
+    )
+      .bind(cacheKey, now - CACHE_TTL_MS)
+      .first();
+    if (cached && cached.answer) {
+      const cachedAnswer = String(cached.answer);
+      let cachedRemaining = -1;
+      if (!auth.isAdmin) {
+        cachedRemaining = Math.max(0, Number(auth.user.quota_total) - Number(auth.user.used));
+      }
+      await recordQuestion(env, auth.nationalCode, text, cachedAnswer, 'cache', true);
+      return ok({ answer: cachedAnswer, quotaRemaining: cachedRemaining, cached: true });
+    }
+
+    const readyModels = models.filter((m) => Number(m.cooldown_until || 0) <= now);
+    if (readyModels.length === 0) {
+      const nextAt = Math.min(...models.map((m) => Number(m.cooldown_until || 0)));
+      const waitSec = Math.max(1, Math.ceil((nextAt - now) / 1000));
+      if (auth.isAdmin) {
+        return fail(`همهٔ مدل‌های فعال موقتاً در محدودیت هستند. زودترین مدل حدود ${waitSec} ثانیه دیگر آماده می‌شود.`, 503);
+      }
+      return fail('سرویس کمی شلوغ است. لطفاً چند لحظه بعد دوباره تلاش کنید.', 502);
+    }
+
     const systemPrompt = await getSystemPrompt(env);
     let answer = '';
+    let usedModel = null;
     let lastError = null;
-    // The Android client waits at most 30 seconds for any server request, so
-    // finish model attempts well inside that window (leaving room for network
-    // latency) and let the client show the low-internet warning if needed.
     const deadline = Date.now() + 24_000;
-    for (const model of models) {
-      const remainingMs = deadline - Date.now();
-      if (remainingMs < 2500) {
-        lastError = lastError || new Error('مهلت پاسخ‌گویی سرویس به پایان رسید.');
-        break;
-      }
-      try {
-        answer = await askModel(env, model, text, systemPrompt, Math.min(13_000, remainingMs));
-        if (answer) break;
-      } catch (err) {
-        lastError = err;
-        console.warn('Model failed:', model.id, err && err.message ? err.message : err);
+    outer: for (const model of readyModels) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs < 2500) {
+          lastError = lastError || new AiError('مهلت پاسخ‌گویی سرویس به پایان رسید.', 'timeout');
+          break outer;
+        }
+        const startedAt = Date.now();
+        try {
+          answer = await callModel(env, model, text, systemPrompt, {
+            timeoutMs: Math.min(13_000, remainingMs),
+          });
+          usedModel = model;
+          await updateModelSuccess(env, model.id, Date.now() - startedAt);
+          if (answer) break outer;
+        } catch (err) {
+          const latency = Date.now() - startedAt;
+          lastError = err;
+          await updateModelFailure(env, model.id, err, latency);
+          console.warn('Model failed:', model.id, err && err.message ? err.message : err);
+          const waitMs = Number(err && err.retryAfterMs) || 0;
+          if (
+            attempt === 0 &&
+            err &&
+            err.kind === 'rate_limit' &&
+            waitMs > 0 &&
+            waitMs <= deadline - Date.now() - 2500
+          ) {
+            await sleep(waitMs);
+            continue;
+          }
+          break;
+        }
       }
     }
     if (!answer) {
@@ -412,19 +644,20 @@ async function handleAsk(request, env) {
         const detail = lastError && lastError.message ? lastError.message : 'نامشخص';
         return fail(`هیچ‌کدام از مدل‌های فعال پاسخ ندادند. آخرین خطا: ${detail}`, 502);
       }
-      return fail(
-        'سرویس پاسخ‌گویی در حال حاضر در دسترس نیست. لطفاً بعداً تلاش کنید یا با مدیر تماس بگیرید.',
-        502
-      );
+      const kind = lastError && lastError.kind;
+      if (kind === 'rate_limit') {
+        return fail('سرویس کمی شلوغ است. لطفاً چند لحظه بعد دوباره تلاش کنید.', 502);
+      }
+      return fail('سرویس پاسخ‌گویی در حال حاضر در دسترس نیست. لطفاً بعداً تلاش کنید یا با مدیر تماس بگیرید.', 502);
     }
 
     let remaining = -1;
     if (!auth.isAdmin) {
-      const now = Date.now();
+      const now2 = Date.now();
       const update = await env.DB.prepare(
         'UPDATE users SET used = used + 1, updated_at = ? WHERE code = ? AND used < quota_total'
       )
-        .bind(now, auth.nationalCode)
+        .bind(now2, auth.nationalCode)
         .run();
       if (!update.success || !update.meta || update.meta.changes === 0) {
         return fail('سهمیه شما تمام شده است.', 403);
@@ -436,10 +669,33 @@ async function handleAsk(request, env) {
         .first();
       remaining = Math.max(0, Number(fresh.quota_total) - Number(fresh.used));
     }
-    return ok({ answer, quotaRemaining: remaining });
+    await recordQuestion(env, auth.nationalCode, text, answer, (usedModel && usedModel.label) || '', false);
+    try {
+      await env.DB.prepare(
+        'INSERT INTO answer_cache (key, question, answer, model_label, created_at) VALUES (?, ?, ?, ?, ?) ' +
+          'ON CONFLICT(key) DO UPDATE SET answer = excluded.answer, model_label = excluded.model_label, created_at = excluded.created_at'
+      )
+        .bind(cacheKey, normalizeQuestion(text), answer, (usedModel && usedModel.label) || '', Date.now())
+        .run();
+    } catch (err) {
+      console.warn('cache write failed:', err && err.message ? err.message : err);
+    }
+    return ok({ answer, quotaRemaining: remaining, cached: false });
   } catch (err) {
     const parsed = parseHttpError(err, 500);
     return fail(parsed.message, parsed.status);
+  }
+}
+
+async function recordQuestion(env, code, question, answer, modelLabel, cached) {
+  try {
+    await env.DB.prepare(
+      'INSERT INTO questions (id, code, question, answer, cached, model_label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    )
+      .bind(crypto.randomUUID(), code, question, answer, cached ? 1 : 0, modelLabel || '', Date.now())
+      .run();
+  } catch (err) {
+    console.warn('question history write failed:', err && err.message ? err.message : err);
   }
 }
 
@@ -456,26 +712,27 @@ async function getSystemPrompt(env) {
   return DEFAULT_SYSTEM_PROMPT;
 }
 
-async function askModel(env, modelRow, text, prompt, timeoutMs = 13_000) {
+async function callModel(env, modelRow, text, prompt, options = {}) {
+  const timeoutMs = Math.max(1000, Number(options.timeoutMs) || 13_000);
   const base = String(modelRow.base_url || '').trim().replace(/\/+$/, '');
-  if (!base) throw new Error('آدرس سرویس تنظیم نشده است.');
+  if (!base) throw new AiError('آدرس سرویس تنظیم نشده است.', 'error');
   const endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
   const modelName = String(modelRow.model || '').trim();
-  if (!modelName) throw new Error('شناسهٔ مدل تنظیم نشده است.');
+  if (!modelName) throw new AiError('شناسهٔ مدل تنظیم نشده است.', 'error');
   const apiKey = await decryptSecret(env, modelRow.api_key_enc || '');
-  const effectivePrompt = String(prompt || '').trim() || DEFAULT_SYSTEM_PROMPT;
+  const effectivePrompt = String(prompt || '').trim();
+  const messages = [];
+  if (effectivePrompt) messages.push({ role: 'system', content: effectivePrompt });
+  const userContent = options.rawUser
+    ? text.trim()
+    : `متن سؤال استخراج‌شده از سند:\n${text.trim()}`;
+  messages.push({ role: 'user', content: userContent });
 
-  const payload = {
-    model: modelName,
-    messages: [
-      { role: 'system', content: effectivePrompt },
-      { role: 'user', content: `متن سؤال استخراج‌شده از سند:\n${text.trim()}` },
-    ],
-    temperature: 0.2,
-  };
+  const payload = { model: modelName, messages, temperature: 0.2 };
+  if (options.maxTokens) payload.max_tokens = options.maxTokens;
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Accept': 'application/json',
+    Accept: 'application/json',
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
@@ -489,28 +746,77 @@ async function askModel(env, modelRow, text, prompt, timeoutMs = 13_000) {
     });
   } catch (err) {
     if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
-      throw new Error('زمان پاسخ سرویس به پایان رسید.');
+      throw new AiError('زمان پاسخ سرویس به پایان رسید.', 'timeout');
     }
-    throw new Error('اتصال به سرویس پاسخ‌گویی ناموفق بود.');
+    throw new AiError('اتصال به سرویس پاسخ‌گویی ناموفق بود.', 'network');
   }
   const raw = await response.text();
   if (!response.ok) {
     const detail = raw.replace(/\s+/g, ' ').trim().slice(0, 200);
-    throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+    const retryAfterMs = parseRetryAfterMs(response.headers.get('Retry-After'), raw);
+    let kind = 'error';
+    let retryMs = 0;
+    if (response.status === 429) {
+      kind = 'rate_limit';
+      retryMs = retryAfterMs || 60_000;
+    } else if (response.status === 401 || response.status === 403) {
+      kind = 'auth';
+    } else if (response.status === 408 || response.status === 504) {
+      kind = 'timeout';
+    }
+    throw new AiError(`HTTP ${response.status}${detail ? `: ${detail}` : ''}`, kind, response.status, retryMs);
   }
   let data;
   try {
     data = JSON.parse(raw);
   } catch (_) {
-    throw new Error('پاسخ سرویس نامعتبر بود.');
+    throw new AiError('پاسخ سرویس نامعتبر بود.', 'error');
   }
-  const content =
-    data && data.choices && data.choices[0] && data.choices[0].message
-      ? data.choices[0].message.content
-      : '';
+  const message = data && data.choices && data.choices[0] && data.choices[0].message;
+  let content = message ? message.content : '';
+  if (Array.isArray(content)) {
+    content = content
+      .map((part) => (typeof part === 'string' ? part : part && part.text ? part.text : ''))
+      .join('');
+  }
   const answer = typeof content === 'string' ? content.trim() : '';
-  if (!answer) throw new Error('پاسخ خالی از سرویس دریافت شد.');
+  if (!answer) throw new AiError('پاسخ خالی از سرویس دریافت شد.', 'error');
   return answer;
+}
+
+async function testModelRow(env, modelRow, mode) {
+  const startedAt = Date.now();
+  const isTest = true;
+  try {
+    let answer;
+    if (mode === 'prompt') {
+      const prompt = await getSystemPrompt(env);
+      answer = await callModel(env, modelRow, SAMPLE_PROMPT_QUESTION, prompt, {
+        timeoutMs: 15_000,
+        maxTokens: 120,
+      });
+    } else {
+      answer = await callModel(env, modelRow, 'فقط کلمهٔ تست را بنویس.', '', {
+        timeoutMs: 12_000,
+        maxTokens: 16,
+        rawUser: true,
+      });
+    }
+    const latencyMs = Date.now() - startedAt;
+    await updateModelSuccess(env, modelRow.id, latencyMs, isTest);
+    return { success: true, latencyMs, answer, status: 'ok', error: '', retryAfterMs: 0 };
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    await updateModelFailure(env, modelRow.id, err, latencyMs, isTest);
+    return {
+      success: false,
+      latencyMs,
+      answer: '',
+      status: (err && err.kind) || 'error',
+      error: String((err && err.message) || 'خطای نامشخص'),
+      retryAfterMs: Number(err && err.retryAfterMs) || 0,
+    };
+  }
 }
 
 async function fetchUpdateManifest() {
@@ -607,7 +913,10 @@ async function handleAdmin(request, env, subPath) {
     if (section === 'users') {
       if (parts.length === 1 && method === 'GET') {
         const rows = await env.DB.prepare(
-          'SELECT code, name, quota_total, used FROM users ORDER BY created_at DESC, code ASC'
+          'SELECT u.code, u.name, u.quota_total, u.used, ' +
+            '(SELECT COUNT(*) FROM questions q WHERE q.code = u.code) AS question_count, ' +
+            '(SELECT MAX(q.created_at) FROM questions q WHERE q.code = u.code) AS last_question_at ' +
+            'FROM users u ORDER BY u.created_at DESC, u.code ASC'
         ).all();
         return ok({ users: (rows.results || []).map(normalizeUser) });
       }
@@ -699,9 +1008,141 @@ async function handleAdmin(request, env, subPath) {
           .run();
         return ok({ systemPrompt: effective });
       }
+      if (parts.length === 2 && parts[1] === 'pin' && method === 'PUT') {
+        const body = await readJson(request);
+        const newPin = String(body.newPin ?? '').trim();
+        if (!/^\d{4,16}$/.test(newPin)) {
+          return fail('رمز جدید باید ۴ تا ۱۶ رقم باشد.', 400);
+        }
+        const salt = randomHex(16);
+        const hash = await sha256Hex(`${salt}:${newPin}`);
+        const now = Date.now();
+        await env.DB.prepare(
+          "INSERT INTO settings (key, value, updated_at) VALUES ('admin_pin_verifier', ?, ?) " +
+            'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+        )
+          .bind(`${salt}:${hash}`, now)
+          .run();
+        return ok();
+      }
+    }
+
+    if (section === 'questions' && parts.length === 1 && method === 'GET') {
+      const url = new URL(request.url);
+      const code = normalizeCode(url.searchParams.get('code') || '');
+      const q = String(url.searchParams.get('q') || '').trim();
+      const limit = clampLimit(url.searchParams.get('limit'), 100, 200);
+      const like = `%${q}%`;
+      const where = [];
+      const binds = [];
+      if (code) {
+        where.push('q.code = ?');
+        binds.push(code);
+      }
+      if (q) {
+        where.push("(q.question LIKE ? OR q.answer LIKE ? OR q.code LIKE ? OR COALESCE(u.name, '') LIKE ?)");
+        binds.push(like, like, like, like);
+      }
+      const sql =
+        "SELECT q.id, q.code, COALESCE(u.name, '') AS name, q.question, q.answer, q.cached, q.model_label, q.created_at " +
+        'FROM questions q LEFT JOIN users u ON u.code = q.code ' +
+        (where.length ? `WHERE ${where.join(' AND ')} ` : '') +
+        'ORDER BY q.created_at DESC LIMIT ?';
+      binds.push(limit);
+      const rows = await env.DB.prepare(sql).bind(...binds).all();
+      return ok({ questions: (rows.results || []).map(publicQuestion) });
     }
 
     if (section === 'models') {
+      if (parts.length === 2 && parts[1] === 'bulk-action' && method === 'POST') {
+        const body = await readJson(request);
+        const ids = Array.isArray(body.ids)
+          ? [...new Set(body.ids.map((id) => String(id || '').trim()).filter(Boolean))]
+          : [];
+        const action = String(body.action || '').trim();
+        if (ids.length === 0) return fail('هیچ مدلی انتخاب نشده است.', 400);
+        if (ids.length > 200) return fail('حداکثر ۲۰۰ مدل در هر عملیات مجاز است.', 400);
+        const placeholders = ids.map(() => '?').join(',');
+        const now = Date.now();
+        if (action === 'delete') {
+          await env.DB.prepare(`DELETE FROM models WHERE id IN (${placeholders})`).bind(...ids).run();
+          return ok({ affected: ids.length });
+        }
+        if (action === 'enable' || action === 'disable') {
+          await env.DB.prepare(
+            `UPDATE models SET enabled = ?, updated_at = ? WHERE id IN (${placeholders})`
+          )
+            .bind(action === 'enable' ? 1 : 0, now, ...ids)
+            .run();
+          return ok({ affected: ids.length });
+        }
+        if (action === 'update') {
+          const baseUrl = body.baseUrl !== undefined ? String(body.baseUrl ?? '').trim() : '';
+          const model = body.model !== undefined ? String(body.model ?? '').trim() : '';
+          if (!baseUrl && !model) return fail('حداقل یک مقدار برای ویرایش گروهی وارد کنید.', 400);
+          if (baseUrl && !baseUrl.startsWith('http://') && !baseUrl.startsWith('https://')) {
+            return fail('آدرس API باید با http:// یا https:// شروع شود.', 400);
+          }
+          const sets = [];
+          const binds = [];
+          if (baseUrl) {
+            sets.push('base_url = ?');
+            binds.push(baseUrl);
+          }
+          if (model) {
+            sets.push('model = ?');
+            binds.push(model);
+          }
+          sets.push('updated_at = ?');
+          binds.push(now);
+          await env.DB.prepare(`UPDATE models SET ${sets.join(', ')} WHERE id IN (${placeholders})`)
+            .bind(...binds, ...ids)
+            .run();
+          return ok({ affected: ids.length });
+        }
+        return fail('عملیات گروهی نامعتبر است.', 400);
+      }
+      if (parts.length === 3 && parts[2] === 'test' && method === 'POST') {
+        const id = decodeURIComponent(parts[1]);
+        const row = await env.DB.prepare('SELECT * FROM models WHERE id = ?').bind(id).first();
+        if (!row) return fail('مدل پیدا نشد.', 404);
+        const body = await readJson(request);
+        const mode = body.mode === 'prompt' ? 'prompt' : 'basic';
+        const result = await testModelRow(env, row, mode);
+        return ok({ result });
+      }
+      if (parts.length === 3 && parts[2] === 'copy' && method === 'POST') {
+        const id = decodeURIComponent(parts[1]);
+        const existing = await env.DB.prepare('SELECT * FROM models WHERE id = ?').bind(id).first();
+        if (!existing) return fail('مدل پیدا نشد.', 404);
+        const body = await readJson(request);
+        const apiKey = String(body.apiKey ?? '').trim();
+        if (!apiKey) return fail('کلید API جدید را وارد کنید.', 400);
+        const label = String(body.label ?? '').trim() || `${String(existing.label || 'مدل')} (کپی)`;
+        const enc = await encryptSecret(env, apiKey);
+        const maxRow = await env.DB.prepare('SELECT COALESCE(MAX(position), 0) AS maxPos FROM models').first();
+        const nextPos = Number(maxRow ? maxRow.maxPos : 0) + 1;
+        const newId = crypto.randomUUID();
+        const now = Date.now();
+        await env.DB.prepare(
+          'INSERT INTO models (id, label, base_url, api_key_enc, model, system_prompt, enabled, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+          .bind(
+            newId,
+            label,
+            existing.base_url,
+            enc,
+            existing.model,
+            '',
+            1,
+            nextPos,
+            now,
+            now
+          )
+          .run();
+        const created = await env.DB.prepare('SELECT * FROM models WHERE id = ?').bind(newId).first();
+        return ok({ model: publicModel(created) });
+      }
       if (parts.length === 1 && method === 'GET') {
         const rows = await env.DB.prepare(
           'SELECT * FROM models ORDER BY position ASC, created_at ASC'
