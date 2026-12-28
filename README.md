@@ -31,7 +31,7 @@
 - پکیج: `ir.scananswer.app`
 - زبان: Kotlin + Jetpack Compose
 - حداقل نسخهٔ اندروید: 7.0 (API 24)
-- نسخه: `0.12.0` (`versionCode 17`)
+- نسخه: `0.13.0` (`versionCode 18`)
 - مخزن: https://github.com/ahmadipcstore-bit/scan-answer
 
 ## ساخت

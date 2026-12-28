@@ -668,7 +668,7 @@ private fun LoginScreen(
 
         Spacer(Modifier.height(28.dp))
         Text(
-            "نسخه ${BuildConfig.VERSION_NAME}",
+            "نسخه ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
             color = Muted,
             fontSize = 13.sp
         )
