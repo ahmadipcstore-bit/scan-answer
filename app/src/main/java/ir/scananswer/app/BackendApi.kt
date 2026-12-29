@@ -34,7 +34,13 @@ data class Session(
     val name: String = "",
     val quotaTotal: Int,
     val quotaRemaining: Int,
-    val isAdmin: Boolean = false
+    val isAdmin: Boolean = false,
+    val inputMode: String = "ocr"
+)
+
+data class AdminSettings(
+    val systemPrompt: String,
+    val inputMode: String = "ocr"
 )
 
 data class AppUser(
@@ -169,12 +175,30 @@ object BackendApi {
             token = token,
             body = JSONObject().put("text", text)
         )
-        return AskResult(
-            answer = data.optString("answer"),
-            quotaRemaining = data.optInt("quotaRemaining", 0),
-            cached = data.optBoolean("cached", false)
-        )
+        return parseAskResult(data)
     }
+
+    suspend fun askImage(
+        token: String,
+        imageBase64: String,
+        imageMime: String = "image/jpeg"
+    ): AskResult {
+        val data = request(
+            "POST",
+            "/api/ask",
+            token = token,
+            body = JSONObject()
+                .put("imageBase64", imageBase64)
+                .put("imageMime", imageMime)
+        )
+        return parseAskResult(data)
+    }
+
+    private fun parseAskResult(data: JSONObject): AskResult = AskResult(
+        answer = data.optString("answer"),
+        quotaRemaining = data.optInt("quotaRemaining", 0),
+        cached = data.optBoolean("cached", false)
+    )
 
     suspend fun history(token: String, query: String = "", limit: Int = 60): List<HistoryItem> {
         val path = "/api/history?limit=$limit" +
@@ -235,9 +259,12 @@ object BackendApi {
         request("DELETE", "/api/admin/users/${encode(code)}", token = token)
     }
 
-    suspend fun adminGetSystemPrompt(token: String): String {
+    suspend fun adminGetSettings(token: String): AdminSettings {
         val data = request("GET", "/api/admin/settings", token = token)
-        return data.optString("systemPrompt")
+        return AdminSettings(
+            systemPrompt = data.optString("systemPrompt"),
+            inputMode = data.optString("inputMode", "ocr").takeIf { it == "vision" } ?: "ocr"
+        )
     }
 
     suspend fun adminSetSystemPrompt(token: String, systemPrompt: String) {
@@ -246,6 +273,15 @@ object BackendApi {
             "/api/admin/settings",
             token = token,
             body = JSONObject().put("systemPrompt", systemPrompt)
+        )
+    }
+
+    suspend fun adminSetInputMode(token: String, inputMode: String) {
+        request(
+            "PUT",
+            "/api/admin/settings",
+            token = token,
+            body = JSONObject().put("inputMode", inputMode)
         )
     }
 
@@ -489,7 +525,8 @@ object BackendApi {
         name = o.optString("name"),
         quotaTotal = o.optInt("quotaTotal", 0),
         quotaRemaining = o.optInt("quotaRemaining", 0),
-        isAdmin = o.optBoolean("isAdmin", false)
+        isAdmin = o.optBoolean("isAdmin", false),
+        inputMode = o.optString("inputMode", "ocr").takeIf { it == "vision" } ?: "ocr"
     )
 
     private fun parseUser(o: JSONObject): AppUser {

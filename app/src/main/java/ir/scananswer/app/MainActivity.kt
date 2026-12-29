@@ -166,6 +166,7 @@ private fun sessionToJson(session: Session): String = JSONObject()
     .put("quotaTotal", session.quotaTotal)
     .put("quotaRemaining", session.quotaRemaining)
     .put("isAdmin", session.isAdmin)
+    .put("inputMode", session.inputMode)
     .toString()
 
 private fun sessionFromJson(raw: String?): Session? {
@@ -178,7 +179,8 @@ private fun sessionFromJson(raw: String?): Session? {
             name = o.optString("name"),
             quotaTotal = o.optInt("quotaTotal", 0),
             quotaRemaining = o.optInt("quotaRemaining", 0),
-            isAdmin = o.optBoolean("isAdmin", false)
+            isAdmin = o.optBoolean("isAdmin", false),
+            inputMode = o.optString("inputMode", "ocr").takeIf { it == "vision" } ?: "ocr"
         )
     } catch (_: Exception) {
         null
@@ -377,14 +379,24 @@ private fun ScanAnswerApp() {
         }
     }
 
-    fun attemptAsk(token: String, text: String) {
+    fun attemptAsk(token: String, text: String, imageUri: Uri? = null) {
         scope.launch {
             sending = true
-            busyInfo = BusyInfo("در حال ارسال سؤال و دریافت پاسخ از سرور…")
+            busyInfo = BusyInfo(
+                if (imageUri != null) "در حال ارسال تصویر سؤال و دریافت پاسخ از سرور…"
+                else "در حال ارسال سؤال و دریافت پاسخ از سرور…"
+            )
             timeoutPrompt = null
             errorText = null
             try {
-                val result = BackendApi.ask(token, text)
+                val result = if (imageUri != null) {
+                    val base64 = withContext(Dispatchers.IO) {
+                        encodeImageBase64ForUpload(context, imageUri)
+                    }
+                    BackendApi.askImage(token, base64)
+                } else {
+                    BackendApi.ask(token, text)
+                }
                 if (authToken == token) {
                     answer = result.answer
                     session?.let { existing ->
@@ -403,7 +415,11 @@ private fun ScanAnswerApp() {
                     e.statusCode == 408 -> {
                         errorText = LOW_INTERNET_MESSAGE
                         timeoutPrompt = TimeoutPrompt(
-                            retry = { authToken?.let { latestToken -> attemptAsk(latestToken, text) } }
+                            retry = {
+                                authToken?.let { latestToken ->
+                                    attemptAsk(latestToken, text, imageUri)
+                                }
+                            }
                         )
                     }
                     e.statusCode == 403 && session?.isAdmin != true -> {
@@ -567,11 +583,15 @@ private fun ScanAnswerApp() {
 
             Screen.Crop -> {
                 val uri = capturedUri
+                val current = session
                 if (uri == null) {
                     screen = Screen.Camera
+                } else if (current == null) {
+                    screen = Screen.Login
                 } else {
                     CropScreen(
                         uri = uri,
+                        useTextBoundsFallback = current.inputMode != "vision",
                         onCropped = { croppedUri ->
                             previewUri = croppedUri
                             answer = null
@@ -603,6 +623,7 @@ private fun ScanAnswerApp() {
                             sending = sending,
                             quotaRemaining = current.quotaRemaining,
                             isAdmin = current.isAdmin,
+                            inputMode = current.inputMode,
                             onOcr = { runLocalOcr(it) },
                             onRescan = {
                                 if (!sending) {
@@ -625,6 +646,16 @@ private fun ScanAnswerApp() {
                                         endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
                                     } else {
                                         attemptAsk(token, ocrText)
+                                    }
+                                }
+                            },
+                            onSendImage = {
+                                if (!sending && session?.inputMode == "vision") {
+                                    val token = authToken
+                                    if (token == null) {
+                                        endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
+                                    } else {
+                                        attemptAsk(token, text = "", imageUri = uri)
                                     }
                                 }
                             },
@@ -986,12 +1017,15 @@ private fun PreviewScreen(
     sending: Boolean,
     quotaRemaining: Int,
     isAdmin: Boolean,
+    inputMode: String,
     onOcr: suspend (Uri) -> BinaOcr.OcrResult,
     onRescan: () -> Unit,
     onCancel: () -> Unit,
     onSend: (String) -> Unit,
+    onSendImage: () -> Unit,
     onNextQuestion: () -> Unit
 ) {
+    val isVision = inputMode == "vision"
     var displayRotation by remember(uri) { mutableStateOf(0f) }
     val rawBitmap = rememberBitmap(uri)
     val bitmap = remember(rawBitmap, displayRotation) {
@@ -1011,10 +1045,18 @@ private fun PreviewScreen(
     var editableText by remember(uri) { mutableStateOf("") }
     var ocrDone by remember(uri) { mutableStateOf(false) }
     var ocrError by remember(uri) { mutableStateOf<String?>(null) }
+    var visionAutoStarted by remember(uri, isVision) { mutableStateOf(false) }
     var entered by remember(uri) { mutableStateOf(false) }
 
-    LaunchedEffect(uri) {
+    LaunchedEffect(uri, isVision) {
         entered = true
+        if (isVision) {
+            if (!visionAutoStarted) {
+                visionAutoStarted = true
+                onSendImage()
+            }
+            return@LaunchedEffect
+        }
         try {
             val result = onOcr(uri)
             ocrText = result.text
@@ -1059,11 +1101,14 @@ private fun PreviewScreen(
                 if (!showingAnswer) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         GradientButton(
-                            text = "ارسال سؤال",
-                            enabled = !sending && ocrDone && editableText.isNotBlank(),
+                            text = if (sending) "در حال ارسال…" else "ارسال سؤال",
+                            enabled = !sending && (
+                                if (isVision) visionAutoStarted
+                                else ocrDone && editableText.isNotBlank()
+                                ),
                             icon = { Icon(Icons.Filled.Send, null, tint = Color.White) }
                         ) {
-                            onSend(editableText)
+                            if (isVision) onSendImage() else onSend(editableText)
                         }
                         Spacer(Modifier.height(12.dp))
                         Row(
@@ -1242,83 +1287,85 @@ private fun PreviewScreen(
             )
         }
 
-        // 2) Extracted text above the image preview.
-        Spacer(Modifier.height(18.dp))
-        AnimatedVisibility(visible = entered, enter = bouncyEnter) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                elevation = CardDefaults.cardElevation(defaultElevation = 5.dp)
-            ) {
-                Column(modifier = Modifier.padding(20.dp)) {
-                    Text(
-                        "متن استخراج شده از تصویر",
-                        fontWeight = FontWeight.ExtraBold,
-                        color = Ink,
-                        fontSize = 18.sp
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "اگر متن استخراج شده با متن سوال یکسان نیست، متن رو ویرایش کنید",
-                        color = Color(0xFFC62828),
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp,
-                        lineHeight = 20.sp
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    when {
-                        !ocrDone -> Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                color = Teal,
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Text("در حال خواندن متن روی گوشی…", color = Muted)
-                        }
-                        else -> {
-                            if (ocrError != null) {
-                                Text(
-                                    ocrError ?: "",
-                                    color = Color(0xFFC62828),
-                                    fontWeight = FontWeight.SemiBold
+        // 2) Extracted text above the image preview (OCR mode only).
+        if (!isVision) {
+            Spacer(Modifier.height(18.dp))
+            AnimatedVisibility(visible = entered, enter = bouncyEnter) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(24.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 5.dp)
+                ) {
+                    Column(modifier = Modifier.padding(20.dp)) {
+                        Text(
+                            "متن استخراج شده از تصویر",
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Ink,
+                            fontSize = 18.sp
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "اگر متن استخراج شده با متن سوال یکسان نیست، متن رو ویرایش کنید",
+                            color = Color(0xFFC62828),
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            lineHeight = 20.sp
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        when {
+                            !ocrDone -> Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    color = Teal,
+                                    modifier = Modifier.size(22.dp)
                                 )
-                                Spacer(Modifier.height(10.dp))
+                                Text("در حال خواندن متن روی گوشی…", color = Muted)
                             }
-                            OutlinedTextField(
-                                value = editableText,
-                                onValueChange = {
-                                    editableText = it
-                                    previewPrefs.edit().putString(draftKey, it).apply()
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                enabled = !sending,
-                                placeholder = {
+                            else -> {
+                                if (ocrError != null) {
                                     Text(
-                                        "متنی پیدا نشد؛ می‌توانید متن سوال را تایپ کنید.",
-                                        color = Muted
+                                        ocrError ?: "",
+                                        color = Color(0xFFC62828),
+                                        fontWeight = FontWeight.SemiBold
                                     )
-                                },
-                                textStyle = TextStyle(
-                                    color = Ink,
-                                    fontSize = 17.sp,
-                                    lineHeight = 30.sp
-                                ),
-                                shape = RoundedCornerShape(16.dp),
-                                minLines = 4,
-                                maxLines = 12
-                            )
-                            if (ocrText != null && editableText != ocrText) {
-                                TextButton(
-                                    onClick = {
-                                        editableText = ocrText.orEmpty()
-                                        previewPrefs.edit().putString(draftKey, editableText).apply()
+                                    Spacer(Modifier.height(10.dp))
+                                }
+                                OutlinedTextField(
+                                    value = editableText,
+                                    onValueChange = {
+                                        editableText = it
+                                        previewPrefs.edit().putString(draftKey, it).apply()
                                     },
-                                    enabled = !sending
-                                ) {
-                                    Text("بازگردانی به متن اصلی OCR", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                    modifier = Modifier.fillMaxWidth(),
+                                    enabled = !sending,
+                                    placeholder = {
+                                        Text(
+                                            "متنی پیدا نشد؛ می‌توانید متن سوال را تایپ کنید.",
+                                            color = Muted
+                                        )
+                                    },
+                                    textStyle = TextStyle(
+                                        color = Ink,
+                                        fontSize = 17.sp,
+                                        lineHeight = 30.sp
+                                    ),
+                                    shape = RoundedCornerShape(16.dp),
+                                    minLines = 4,
+                                    maxLines = 12
+                                )
+                                if (ocrText != null && editableText != ocrText) {
+                                    TextButton(
+                                        onClick = {
+                                            editableText = ocrText.orEmpty()
+                                            previewPrefs.edit().putString(draftKey, editableText).apply()
+                                        },
+                                        enabled = !sending
+                                    ) {
+                                        Text("بازگردانی به متن اصلی OCR", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                    }
                                 }
                             }
                         }

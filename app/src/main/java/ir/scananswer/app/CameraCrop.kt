@@ -298,7 +298,8 @@ fun CropScreen(
     uri: Uri,
     onCropped: (Uri) -> Unit,
     onRetake: () -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    useTextBoundsFallback: Boolean = true
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -329,7 +330,7 @@ fun CropScreen(
 
     // Auto-detect the question region inside a photographed exam screen first;
     // otherwise fall back to the document/page edges (or OCR text bounds).
-    LaunchedEffect(bitmap) {
+    LaunchedEffect(bitmap, useTextBoundsFallback) {
         val current = bitmap ?: return@LaunchedEffect
         if (autoPlaced) return@LaunchedEffect
         val questionQuad = withContext(Dispatchers.Default) {
@@ -355,6 +356,11 @@ fun CropScreen(
         if (detected != null) {
             quad = detected
             statusNote = "لبه‌های سند خودکار تشخیص داده شد؛ در صورت نیاز گوشه‌ها را بکشید."
+            autoPlaced = true
+            return@LaunchedEffect
+        }
+        if (!useTextBoundsFallback) {
+            statusNote = "لبه‌های سند پیدا نشد؛ کادر را دستی دور سؤال و گزینه‌ها بکشید."
             autoPlaced = true
             return@LaunchedEffect
         }

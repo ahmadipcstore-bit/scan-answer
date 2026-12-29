@@ -2,6 +2,7 @@ package ir.scananswer.app
 
 import android.os.SystemClock
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -66,6 +68,7 @@ fun AdminPanelScreen(
     var models by remember { mutableStateOf<List<AiModelConfig>>(emptyList()) }
     var systemPrompt by remember { mutableStateOf("") }
     var systemPromptDraft by remember { mutableStateOf("") }
+    var inputMode by remember { mutableStateOf("ocr") }
     var loadedOnce by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var loadingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
@@ -127,6 +130,20 @@ fun AdminPanelScreen(
                 if (error == LOW_INTERNET_MESSAGE) {
                     timeoutPrompt = TimeoutPrompt(retry = { runAction(block) })
                 }
+            }
+        }
+    }
+
+    fun changeInputMode(mode: String) {
+        if (busyAction || inputMode == mode) return
+        val previous = inputMode
+        runAction {
+            inputMode = mode
+            try {
+                BackendApi.adminSetInputMode(token, mode)
+            } catch (e: Exception) {
+                inputMode = previous
+                throw e
             }
         }
     }
@@ -199,11 +216,12 @@ fun AdminPanelScreen(
         loadingStartedAt = SystemClock.elapsedRealtime()
         try {
             val loadedUsers = BackendApi.adminListUsers(token)
-            val loadedPrompt = BackendApi.adminGetSystemPrompt(token)
+            val loadedSettings = BackendApi.adminGetSettings(token)
             val loadedModels = BackendApi.adminListModels(token)
             users = loadedUsers
-            systemPrompt = loadedPrompt
-            systemPromptDraft = loadedPrompt
+            systemPrompt = loadedSettings.systemPrompt
+            systemPromptDraft = loadedSettings.systemPrompt
+            inputMode = loadedSettings.inputMode
             models = loadedModels
             selectedModelIds = selectedModelIds.filter { id -> loadedModels.any { it.id == id } }.toSet()
             loadedOnce = true
@@ -358,6 +376,45 @@ fun AdminPanelScreen(
                 }
             }
         } else {
+            Spacer(Modifier.height(16.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        "حالت ارسال سؤال",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = AdminInk
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "این تنظیم برای همهٔ کاربران اعمال می‌شود. فقط یکی از دو حالت فعال است.",
+                        color = AdminMuted,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    InputModeOption(
+                        title = "۱) اول OCR، بعد ارسال متن",
+                        description = "متن سؤال روی گوشی استخراج و قابل ویرایش می‌شود، سپس متن برای مدل ارسال می‌شود.",
+                        selected = inputMode == "ocr",
+                        enabled = !busyAction,
+                        onClick = { changeInputMode("ocr") }
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    InputModeOption(
+                        title = "۲) ارسال مستقیم تصویر",
+                        description = "بعد از برش، تصویر سؤال بدون OCR برای مدل هوش مصنوعی ارسال می‌شود. مدل انتخابی باید از ورودی تصویری پشتیبانی کند؛ در صورت خطا مدل بعدی امتحان می‌شود.",
+                        selected = inputMode == "vision",
+                        enabled = !busyAction,
+                        onClick = { changeInputMode("vision") }
+                    )
+                }
+            }
+
             Spacer(Modifier.height(22.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1146,6 +1203,54 @@ fun AdminPanelScreen(
             results = results,
             onDismiss = { promptTestResults = null }
         )
+    }
+}
+
+@Composable
+private fun InputModeOption(
+    title: String,
+    description: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) Color(0xFFEAF6F6) else Color(0xFFF7FAFC)
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            RadioButton(selected = selected, onClick = null, enabled = enabled)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(top = 2.dp)
+            ) {
+                Text(
+                    title,
+                    fontWeight = FontWeight.Bold,
+                    color = AdminInk,
+                    fontSize = 14.sp
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    description,
+                    color = AdminMuted,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp
+                )
+            }
+        }
     }
 }
 

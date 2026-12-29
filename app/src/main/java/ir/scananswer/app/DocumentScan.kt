@@ -794,26 +794,30 @@ object DocumentScan {
         if (small !== bitmap) small.recycle()
 
         val n = w * h
-        val red = IntArray(n)
-        val green = IntArray(n)
-        val blue = IntArray(n)
+        val red = FloatArray(n)
+        val green = FloatArray(n)
+        val blue = FloatArray(n)
         for (i in 0 until n) {
             val c = pixels[i]
-            red[i] = (c shr 16) and 0xFF
-            green[i] = (c shr 8) and 0xFF
-            blue[i] = c and 0xFF
+            red[i] = ((c shr 16) and 0xFF).toFloat()
+            green[i] = ((c shr 8) and 0xFF).toFloat()
+            blue[i] = (c and 0xFF).toFloat()
         }
+        // Normalise the white point using the brightest 40% of pixels. This
+        // neutralises the blue/teal cast of photographed phone screens so the
+        // orange question badge and the green/red buttons are recognisable.
+        whiteBalance(red, green, blue)
 
         // Bottom anchor: the solid green "next question" button or the red
         // "finish exam" button in the lower-left part of the question panel.
         val button = findLargestBlob(
             red, green, blue, w, h,
             (w * 0.0f).toInt(), (h * 0.45f).toInt(),
-            (w * 0.68f).toInt(), (h * 0.92f).toInt(),
-            (n * 0.0055f).toInt().coerceAtLeast(80)
+            (w * 0.70f).toInt(), (h * 0.95f).toInt(),
+            (n * 0.004f).toInt().coerceAtLeast(80)
         ) { r, g, b ->
-            val isGreen = g > 55 && g > r * 1.15f && g > b * 1.08f && (g - r) > 10
-            val isRed = r > 100 && r > g * 1.35f && r > b * 1.25f && (r - g) > 35
+            val isGreen = g > 50f && g > r * 1.10f && g > b * 1.03f && (g - r) > 8f
+            val isRed = r > 90f && r > g * 1.30f && r > b * 1.20f && (r - g) > 25f
             isGreen || isRed
         } ?: return null
         if (button.maxX - button.minX < w * 0.10f ||
@@ -821,14 +825,15 @@ object DocumentScan {
         ) return null
 
         // Top anchor: the orange-ringed question-number badge near the right
-        // edge. Limit x below 0.94w so cracked-glass edges do not interfere.
+        // edge. Start at 0.62w so unrelated warm blobs in the middle of the
+        // screen do not win over the real badge.
         val circle = findLargestBlob(
             red, green, blue, w, h,
-            (w * 0.72f).toInt(), (h * 0.10f).toInt(),
-            (w * 0.94f).toInt(), (h * 0.42f).toInt(),
-            (n * 0.0006f).toInt().coerceAtLeast(40)
+            (w * 0.62f).toInt(), (h * 0.06f).toInt(),
+            (w * 0.985f).toInt(), (h * 0.55f).toInt(),
+            (n * 0.0004f).toInt().coerceAtLeast(30)
         ) { r, g, b ->
-            r > 90 && g > 55 && (r - b) > 20 && (r - g) > 4 && (r - g) < 110
+            r > 80f && g > 45f && (r - b) > 12f && (r - g) > 2f && (r - g) < 120f
         } ?: return null
         if (circle.maxX - circle.minX < w * 0.025f ||
             circle.maxY - circle.minY < h * 0.015f
@@ -844,10 +849,63 @@ object DocumentScan {
         return floatArrayOf(0.02f, top, 0.995f, bottom)
     }
 
+    private fun whiteBalance(red: FloatArray, green: FloatArray, blue: FloatArray) {
+        val n = red.size
+        if (n == 0) return
+        val gray = IntArray(n)
+        val hist = IntArray(256)
+        for (i in 0 until n) {
+            val y = (0.299f * red[i] + 0.587f * green[i] + 0.114f * blue[i])
+                .roundToInt().coerceIn(0, 255)
+            gray[i] = y
+            hist[y]++
+        }
+        fun percentile(fraction: Double): Int {
+            val target = fraction * n
+            var acc = 0
+            for (v in 0..255) {
+                acc += hist[v]
+                if (acc >= target) return v
+            }
+            return 255
+        }
+        var cut = max(120, percentile(0.60))
+        var selected = 0
+        for (i in 0 until n) if (gray[i] >= cut) selected++
+        if (selected < 100) {
+            cut = percentile(0.80)
+            selected = 0
+            for (i in 0 until n) if (gray[i] >= cut) selected++
+        }
+        if (selected == 0) return
+        var sumR = 0f
+        var sumG = 0f
+        var sumB = 0f
+        for (i in 0 until n) {
+            if (gray[i] >= cut) {
+                sumR += red[i]
+                sumG += green[i]
+                sumB += blue[i]
+            }
+        }
+        val mr = sumR / selected + 0.001f
+        val mg = sumG / selected + 0.001f
+        val mb = sumB / selected + 0.001f
+        val target = (mr + mg + mb) / 3f
+        val gainR = target / mr
+        val gainG = target / mg
+        val gainB = target / mb
+        for (i in 0 until n) {
+            red[i] = (red[i] * gainR).coerceIn(0f, 255f)
+            green[i] = (green[i] * gainG).coerceIn(0f, 255f)
+            blue[i] = (blue[i] * gainB).coerceIn(0f, 255f)
+        }
+    }
+
     private fun findLargestBlob(
-        red: IntArray,
-        green: IntArray,
-        blue: IntArray,
+        red: FloatArray,
+        green: FloatArray,
+        blue: FloatArray,
         w: Int,
         h: Int,
         rx0: Int,
@@ -855,7 +913,7 @@ object DocumentScan {
         rx1: Int,
         ry1: Int,
         minArea: Int,
-        accept: (Int, Int, Int) -> Boolean
+        accept: (Float, Float, Float) -> Boolean
     ): Blob? {
         val x0 = rx0.coerceIn(0, w - 1)
         val y0 = ry0.coerceIn(0, h - 1)

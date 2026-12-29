@@ -1,7 +1,7 @@
 {
-  "versionCode": 24,
-  "versionName": "0.17.0",
-  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.17.0/ScanAnswer-v0.17.0-release.apk",
-  "sha256": "35208f3d351e69059d9d103fba6acda8230bd65afba471a9c1eb0ca74bd89802",
-  "notes": "نسخهٔ ۰.۱۷.۰ — تست تک‌تک و گروهی مدل‌ها با نمایش خطا و تأخیر، مدیریت هوشمند خطای ۴۲۹ و وضعیت زندهٔ مدل‌ها، عملیات گروهی روی مدل‌ها و کپی مدل با کلید جدید، گزارش کاربران و سؤال‌ها با جستجو و خروجی CSV، تغییر رمز مدیر، تاریخچهٔ سؤال‌ها در برنامه با کپی/اشتراک‌گذاری، کش پاسخ سؤال‌های تکراری و ذخیرهٔ خودکار متن OCR."
+  "versionCode": 25,
+  "versionName": "0.18.0",
+  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.18.0/ScanAnswer-v0.18.0-release.apk",
+  "sha256": "ec29b793bb3a1623e9ea36970a4e63e368ccee15885b35144f774b6ff6ffa2b9",
+  "notes": "نسخهٔ ۰.۱۸.۰ — حالت جدید ارسال مستقیم تصویر سؤال (انتخاب مدیر از پنل)، حذف OCR در این حالت، ارسال بدون متن اضافه، و بهبود تشخیص خودکار محدودهٔ سؤال و گزینه‌ها روی عکس صفحهٔ گوشی با نرمال‌سازی رنگ و نشانگرهای دقیق‌تر."
 }

@@ -65,3 +65,5 @@ CREATE TABLE IF NOT EXISTS answer_cache (
   model_label TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL
 );
+
+INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('input_mode', 'ocr', 0);

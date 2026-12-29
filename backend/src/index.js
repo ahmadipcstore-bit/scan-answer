@@ -5,6 +5,11 @@ const UPDATE_MANIFEST_URLS = [
   'https://cdn.jsdelivr.net/gh/ahmadipcstore-bit/scan-answer@main/update.json',
 ];
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const INPUT_MODE_OCR = 'ocr';
+const INPUT_MODE_VISION = 'vision';
+const VISION_QUESTION_PLACEHOLDER = 'تصویر سؤال';
+const VISION_INSTRUCTION = 'سؤال و گزینه‌ها در تصویر زیر مشخص است. پاسخ را طبق دستورالعمل بده.';
+const MAX_IMAGE_BASE64_CHARS = 9_000_000;
 const SAMPLE_PROMPT_QUESTION =
   'سؤال تست چهارگزینه‌ای:\n' +
   'کدام نرم‌افزار برای ویرایش تصویر است؟\n' +
@@ -321,6 +326,35 @@ async function requireAdmin(request, env) {
   return auth;
 }
 
+function normalizeInputMode(value) {
+  const mode = String(value ?? '').trim().toLowerCase();
+  if (mode === INPUT_MODE_VISION) return INPUT_MODE_VISION;
+  if (mode === INPUT_MODE_OCR) return INPUT_MODE_OCR;
+  return '';
+}
+
+async function getInputMode(env) {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT value FROM settings WHERE key = 'input_mode'"
+    ).first();
+    const mode = normalizeInputMode(row && row.value);
+    if (mode) return mode;
+  } catch (_) {
+    // The settings table may not exist yet on older databases.
+  }
+  return INPUT_MODE_OCR;
+}
+
+async function putSetting(env, key, value, now) {
+  await env.DB.prepare(
+    'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+  )
+    .bind(key, value, now)
+    .run();
+}
+
 async function verifyAdminPin(env, pin) {
   try {
     const row = await env.DB.prepare(
@@ -347,6 +381,7 @@ async function handleLogin(request, env) {
     const body = await readJson(request);
     const code = normalizeCode(body.nationalCode);
     if (!isValidCode(code)) return fail('کد ملی باید ۱۰ رقم باشد.', 400);
+    const inputMode = await getInputMode(env);
 
     if (code === ADMIN_NATIONAL_CODE) {
       const pin = String(body.pin ?? '').trim();
@@ -361,6 +396,7 @@ async function handleLogin(request, env) {
         quotaTotal: -1,
         quotaRemaining: -1,
         isAdmin: true,
+        inputMode,
       };
       return ok({ token, session });
     }
@@ -378,6 +414,7 @@ async function handleLogin(request, env) {
       quotaTotal: Math.max(0, Number(user.quota_total) || 0),
       quotaRemaining: Math.max(0, Number(user.quota_total) - Number(user.used)),
       isAdmin: false,
+      inputMode,
     };
     return ok({ token, session });
   } catch (err) {
@@ -405,7 +442,8 @@ async function handleLogout(request, env) {
 async function handleMe(request, env) {
   try {
     const auth = await requireAuth(request, env);
-    return ok({ session: sessionFromAuth(auth) });
+    const inputMode = await getInputMode(env);
+    return ok({ session: { ...sessionFromAuth(auth), inputMode } });
   } catch (err) {
     const parsed = parseHttpError(err, 401);
     return fail(parsed.message, parsed.status);
@@ -550,13 +588,41 @@ async function updateModelFailure(env, modelId, err, latencyMs, isTest = false) 
   }
 }
 
+function parseImagePayload(body) {
+  let raw = String(body.imageBase64 ?? body.imageDataUrl ?? '').trim();
+  let mime = String(body.imageMime ?? '').trim().toLowerCase();
+  if (!raw) return null;
+  if (raw.startsWith('data:')) {
+    const idx = raw.indexOf('base64,');
+    if (idx < 0) throw new HttpError('فرمت تصویر نامعتبر است.', 400);
+    const header = raw.slice(5, idx);
+    raw = raw.slice(idx + 7);
+    if (!mime) mime = header.split(';')[0].trim().toLowerCase();
+  }
+  raw = raw.replace(/\s+/g, '');
+  if (!mime) mime = 'image/jpeg';
+  if (mime === 'image/jpg') mime = 'image/jpeg';
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(mime)) {
+    throw new HttpError('فرمت تصویر پشتیبانی نمی‌شود.', 400);
+  }
+  if (raw.length > MAX_IMAGE_BASE64_CHARS) {
+    throw new HttpError('تصویر سؤال بیش از حد بزرگ است.', 413);
+  }
+  if (raw.length < 100 || raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) {
+    throw new HttpError('تصویر سؤال نامعتبر است.', 400);
+  }
+  return { base64: raw, mime };
+}
+
 async function handleAsk(request, env) {
   try {
     const auth = await requireAuth(request, env);
     const body = await readJson(request);
+    const image = parseImagePayload(body);
     const text = String(body.text ?? '').trim();
-    if (!text) return fail('متن سؤال خالی است.', 400);
-    if (text.length > 8000) return fail('متن سؤال بیش از حد طولانی است.', 400);
+    if (!image && !text) return fail('متن سؤال خالی است.', 400);
+    if (!image && text.length > 8000) return fail('متن سؤال بیش از حد طولانی است.', 400);
+    const historyQuestion = image ? VISION_QUESTION_PLACEHOLDER : text;
 
     if (!auth.isAdmin) {
       const remaining = Number(auth.user.quota_total) - Number(auth.user.used);
@@ -573,20 +639,22 @@ async function handleAsk(request, env) {
     }
 
     const now = Date.now();
-    const cacheKey = await sha256Hex(normalizeQuestion(text));
-    const cached = await env.DB.prepare(
-      'SELECT * FROM answer_cache WHERE key = ? AND created_at >= ?'
-    )
-      .bind(cacheKey, now - CACHE_TTL_MS)
-      .first();
-    if (cached && cached.answer) {
-      const cachedAnswer = String(cached.answer);
-      let cachedRemaining = -1;
-      if (!auth.isAdmin) {
-        cachedRemaining = Math.max(0, Number(auth.user.quota_total) - Number(auth.user.used));
+    if (!image) {
+      const cacheKey = await sha256Hex(normalizeQuestion(text));
+      const cached = await env.DB.prepare(
+        'SELECT * FROM answer_cache WHERE key = ? AND created_at >= ?'
+      )
+        .bind(cacheKey, now - CACHE_TTL_MS)
+        .first();
+      if (cached && cached.answer) {
+        const cachedAnswer = String(cached.answer);
+        let cachedRemaining = -1;
+        if (!auth.isAdmin) {
+          cachedRemaining = Math.max(0, Number(auth.user.quota_total) - Number(auth.user.used));
+        }
+        await recordQuestion(env, auth.nationalCode, text, cachedAnswer, 'cache', true);
+        return ok({ answer: cachedAnswer, quotaRemaining: cachedRemaining, cached: true });
       }
-      await recordQuestion(env, auth.nationalCode, text, cachedAnswer, 'cache', true);
-      return ok({ answer: cachedAnswer, quotaRemaining: cachedRemaining, cached: true });
     }
 
     const readyModels = models.filter((m) => Number(m.cooldown_until || 0) <= now);
@@ -614,7 +682,9 @@ async function handleAsk(request, env) {
         const startedAt = Date.now();
         try {
           answer = await callModel(env, model, text, systemPrompt, {
-            timeoutMs: Math.min(13_000, remainingMs),
+            timeoutMs: Math.min(image ? 15_000 : 13_000, remainingMs),
+            imageBase64: image ? image.base64 : '',
+            imageMime: image ? image.mime : 'image/jpeg',
           });
           usedModel = model;
           await updateModelSuccess(env, model.id, Date.now() - startedAt);
@@ -669,16 +739,19 @@ async function handleAsk(request, env) {
         .first();
       remaining = Math.max(0, Number(fresh.quota_total) - Number(fresh.used));
     }
-    await recordQuestion(env, auth.nationalCode, text, answer, (usedModel && usedModel.label) || '', false);
-    try {
-      await env.DB.prepare(
-        'INSERT INTO answer_cache (key, question, answer, model_label, created_at) VALUES (?, ?, ?, ?, ?) ' +
-          'ON CONFLICT(key) DO UPDATE SET answer = excluded.answer, model_label = excluded.model_label, created_at = excluded.created_at'
-      )
-        .bind(cacheKey, normalizeQuestion(text), answer, (usedModel && usedModel.label) || '', Date.now())
-        .run();
-    } catch (err) {
-      console.warn('cache write failed:', err && err.message ? err.message : err);
+    await recordQuestion(env, auth.nationalCode, historyQuestion, answer, (usedModel && usedModel.label) || '', false);
+    if (!image) {
+      try {
+        const cacheKey = await sha256Hex(normalizeQuestion(text));
+        await env.DB.prepare(
+          'INSERT INTO answer_cache (key, question, answer, model_label, created_at) VALUES (?, ?, ?, ?, ?) ' +
+            'ON CONFLICT(key) DO UPDATE SET answer = excluded.answer, model_label = excluded.model_label, created_at = excluded.created_at'
+        )
+          .bind(cacheKey, normalizeQuestion(text), answer, (usedModel && usedModel.label) || '', Date.now())
+          .run();
+      } catch (err) {
+        console.warn('cache write failed:', err && err.message ? err.message : err);
+      }
     }
     return ok({ answer, quotaRemaining: remaining, cached: false });
   } catch (err) {
@@ -723,9 +796,19 @@ async function callModel(env, modelRow, text, prompt, options = {}) {
   const effectivePrompt = String(prompt || '').trim();
   const messages = [];
   if (effectivePrompt) messages.push({ role: 'system', content: effectivePrompt });
-  const userContent = options.rawUser
-    ? text.trim()
-    : `متن سؤال استخراج‌شده از سند:\n${text.trim()}`;
+  const imageBase64 = String(options.imageBase64 || '').replace(/\s+/g, '');
+  let userContent;
+  if (imageBase64) {
+    const imageMime = String(options.imageMime || 'image/jpeg');
+    userContent = [
+      { type: 'text', text: options.visionInstruction || VISION_INSTRUCTION },
+      { type: 'image_url', image_url: { url: `data:${imageMime};base64,${imageBase64}` } },
+    ];
+  } else {
+    userContent = options.rawUser
+      ? text.trim()
+      : `متن سؤال استخراج‌شده از سند:\n${text.trim()}`;
+  }
   messages.push({ role: 'user', content: userContent });
 
   const payload = { model: modelName, messages, temperature: 0.2 };
@@ -990,23 +1073,36 @@ async function handleAdmin(request, env, subPath) {
     if (section === 'settings') {
       if (parts.length === 1 && method === 'GET') {
         const systemPrompt = await getSystemPrompt(env);
-        return ok({ systemPrompt });
+        const inputMode = await getInputMode(env);
+        return ok({ systemPrompt, inputMode });
       }
       if (parts.length === 1 && method === 'PUT') {
         const body = await readJson(request);
-        const systemPrompt = String(body.systemPrompt ?? '').trim();
-        if (systemPrompt.length > 6000) {
-          return fail('پرامپت سیستم بیش از حد طولانی است.', 400);
+        const hasPrompt = Object.prototype.hasOwnProperty.call(body, 'systemPrompt');
+        const hasMode = Object.prototype.hasOwnProperty.call(body, 'inputMode');
+        if (!hasPrompt && !hasMode) {
+          return fail('مقداری برای ذخیره ارسال نشده است.', 400);
         }
-        const effective = systemPrompt || DEFAULT_SYSTEM_PROMPT;
+        let effective = '';
+        if (hasPrompt) {
+          const systemPrompt = String(body.systemPrompt ?? '').trim();
+          if (systemPrompt.length > 6000) {
+            return fail('پرامپت سیستم بیش از حد طولانی است.', 400);
+          }
+          effective = systemPrompt || DEFAULT_SYSTEM_PROMPT;
+        }
+        let mode = '';
+        if (hasMode) {
+          mode = normalizeInputMode(body.inputMode);
+          if (!mode) return fail('حالت ارسال سؤال نامعتبر است.', 400);
+        }
         const now = Date.now();
-        await env.DB.prepare(
-          "INSERT INTO settings (key, value, updated_at) VALUES ('system_prompt', ?, ?) " +
-            'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
-        )
-          .bind(effective, now)
-          .run();
-        return ok({ systemPrompt: effective });
+        if (hasPrompt) await putSetting(env, 'system_prompt', effective, now);
+        if (hasMode) await putSetting(env, 'input_mode', mode, now);
+        return ok({
+          systemPrompt: await getSystemPrompt(env),
+          inputMode: await getInputMode(env),
+        });
       }
       if (parts.length === 2 && parts[1] === 'pin' && method === 'PUT') {
         const body = await readJson(request);
