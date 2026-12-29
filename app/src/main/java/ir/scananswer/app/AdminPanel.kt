@@ -6,6 +6,7 @@ import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,6 +14,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -314,7 +316,7 @@ fun AdminPanelScreen(
             var text = ""
             var ocrDone = false
             var ocrError: String? = null
-            if (modeAtAdd == "ocr") {
+            if (modeAtAdd != "vision") {
                 try {
                     val result = onOcr(croppedUri)
                     text = result.text
@@ -392,9 +394,16 @@ fun AdminPanelScreen(
                                     if (effectiveText.isBlank()) {
                                         throw IllegalStateException("متن سؤال خالی است.")
                                     }
+                                    val imageBase64 = if (sendMode == "both") {
+                                        withContext(Dispatchers.IO) {
+                                            encodeImageBase64ForUpload(context, item.uri)
+                                        }
+                                    } else ""
                                     val result = BackendApi.adminConcurrencyAsk(
                                         token = token,
-                                        text = effectiveText
+                                        text = effectiveText,
+                                        imageBase64 = imageBase64,
+                                        imageMime = "image/jpeg"
                                     )
                                     val elapsed = SystemClock.elapsedRealtime() - startedAll
                                     updateConcurrencyItem(item.id) {
@@ -479,7 +488,9 @@ fun AdminPanelScreen(
             inputMode = loadedSettings.inputMode
             themeId = loadedSettings.theme
             timeoutSeconds = loadedSettings.timeoutSeconds
-            models = loadedModels
+            // Active models are always shown first; within each group the
+            // server order (priority) is preserved.
+            models = loadedModels.sortedByDescending { it.enabled }
             selectedModelIds = selectedModelIds.filter { id -> loadedModels.any { it.id == id } }.toSet()
             loadedOnce = true
             screenError = null
@@ -916,6 +927,56 @@ fun AdminPanelScreen(
             }
             Spacer(Modifier.height(8.dp))
 
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFDCE8EE)),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(
+                        "راهنمای وضعیت مدل‌ها",
+                        color = AdminInk,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 13.sp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(AdminGreen)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "فعال (سبز): در نوبت پاسخ‌دهی است و به ترتیب اولویت امتحان می‌شود.",
+                            color = AdminInk,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(AdminMuted)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "غیرفعال (خاکستری): در پاسخ‌دهی استفاده نمی‌شود و پایین لیست نمایش داده می‌شود.",
+                            color = AdminMuted,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+
             if (models.isEmpty()) {
                 Text(
                     "هنوز مدلی اضافه نشده است؛ برای پاسخ‌دهی باید حداقل یک مدل فعال باشد.",
@@ -925,10 +986,24 @@ fun AdminPanelScreen(
                 Spacer(Modifier.height(8.dp))
             } else {
                 val nowMs = System.currentTimeMillis()
+                val enabledCount = models.count { it.enabled }
+                val disabledCount = models.size - enabledCount
                 for ((index, model) in models.withIndex()) {
                     val isEnabled = model.enabled
                     val selected = model.id in selectedModelIds
                     val cooling = model.cooldownUntil > nowMs
+                    val groupModels = models.filter { it.enabled == isEnabled }
+                    val groupIndex = groupModels.indexOfFirst { it.id == model.id }.coerceAtLeast(0)
+                    val groupTotal = if (isEnabled) enabledCount else disabledCount
+                    val isFirstInGroup = index == 0 || models[index - 1].enabled != isEnabled
+                    val badgeBg = if (isEnabled) Color(0xFFE3F5EA) else Color(0xFFEDF1F4)
+                    val badgeColor = if (isEnabled) AdminGreen else AdminMuted
+                    val cardBorder = if (isEnabled) Color(0xFF8FCBAA) else Color(0xFFD5DEE4)
+                    val cardBg = when {
+                        selected -> Color(0xFFFFFBF0)
+                        isEnabled -> Color(0xFFF7FCF9)
+                        else -> Color(0xFFF8FAFB)
+                    }
                     val statusLabel = when {
                         cooling -> "محدود تا ${remainingLabel(model.cooldownUntil)}"
                         model.lastStatus == "ok" -> "سالم"
@@ -941,24 +1016,57 @@ fun AdminPanelScreen(
                     }
                     val statusColor = when {
                         cooling -> Color(0xFFB26A00)
-                        model.lastStatus == "ok" -> Color(0xFF1B7F3B)
+                        model.lastStatus == "ok" -> AdminGreen
                         model.lastStatus.isBlank() -> AdminMuted
                         else -> AdminRed
                     }
+                    val canMoveEarlier = groupIndex > 0
+                    val canMoveLater = groupIndex < groupTotal - 1
+                    val moveBorderActive = Color(0xFFB8CED9)
+                    val moveBorderDisabled = Color(0xFFE0E8EC)
+
+                    if (isFirstInGroup) {
+                        Spacer(Modifier.height(if (index == 0) 4.dp else 12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .clip(RoundedCornerShape(99.dp))
+                                    .background(if (isEnabled) AdminGreen else AdminMuted)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (isEnabled) "مدل‌های فعال" else "مدل‌های غیرفعال",
+                                color = if (isEnabled) AdminGreen else AdminMuted,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 14.sp
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "(${toPersianDigits(groupTotal.toString())} مدل)",
+                                color = AdminMuted,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 5.dp),
                         shape = RoundedCornerShape(18.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (selected) Color(0xFFFFFBF0) else Color.White
-                        ),
-                        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                        colors = CardDefaults.cardColors(containerColor = cardBg),
+                        border = BorderStroke(if (isEnabled) 1.5.dp else 1.dp, cardBorder),
+                        elevation = CardDefaults.cardElevation(
+                            defaultElevation = if (isEnabled) 2.dp else 0.dp
+                        )
                     ) {
-                        Column(modifier = Modifier.padding(16.dp)) {
+                        Column(modifier = Modifier.padding(14.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Checkbox(
@@ -969,19 +1077,44 @@ fun AdminPanelScreen(
                                     },
                                     enabled = !busyAction
                                 )
-                                Text(
-                                    "${index + 1}. ${model.label}",
-                                    fontWeight = FontWeight.Bold,
-                                    color = AdminInk,
-                                    fontSize = 16.sp,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    if (isEnabled) "فعال" else "غیرفعال",
-                                    color = if (isEnabled) AdminTeal else AdminMuted,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 13.sp
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "${toPersianDigits((groupIndex + 1).toString())}. ${model.label}",
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = AdminInk,
+                                        fontSize = 16.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        "اولویت ${toPersianDigits((index + 1).toString())} در فهرست",
+                                        color = AdminMuted,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(99.dp))
+                                        .background(badgeBg)
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(RoundedCornerShape(99.dp))
+                                                .background(badgeColor)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            if (isEnabled) "فعال" else "غیرفعال",
+                                            color = badgeColor,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                }
                             }
                             Spacer(Modifier.height(4.dp))
                             Text("مدل: ${model.model}", color = AdminMuted, fontSize = 13.sp)
@@ -1020,101 +1153,165 @@ fun AdminPanelScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(10.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                TextButton(
-                                    onClick = { runTestModels(listOf(model), "basic") },
-                                    enabled = !busyAction
-                                ) {
-                                    Text("تست", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                }
-                                TextButton(
-                                    onClick = { copyingModel = model },
-                                    enabled = !busyAction
-                                ) {
-                                    Text("کپی با کلید", fontSize = 13.sp)
-                                }
-                                TextButton(
+                                Button(
                                     onClick = {
                                         runAction {
                                             BackendApi.adminSetModelEnabled(token, model.id, !model.enabled)
                                         }
                                     },
-                                    enabled = !busyAction
+                                    enabled = !busyAction,
+                                    modifier = Modifier.weight(1.2f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 9.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (isEnabled) Color(0xFFFDECEC) else AdminGreen,
+                                        contentColor = if (isEnabled) AdminRed else Color.White,
+                                        disabledContainerColor = Color(0xFFE5ECEF),
+                                        disabledContentColor = AdminMuted
+                                    )
                                 ) {
                                     Text(
                                         if (isEnabled) "غیرفعال کردن" else "فعال کردن",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        maxLines = 1
                                     )
                                 }
+                                OutlinedButton(
+                                    onClick = { runTestModels(listOf(model), "basic") },
+                                    enabled = !busyAction,
+                                    modifier = Modifier.weight(0.8f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 9.dp),
+                                    border = BorderStroke(1.dp, moveBorderActive)
+                                ) {
+                                    Text("تست", color = AdminInk, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                                OutlinedButton(
+                                    onClick = { copyingModel = model },
+                                    enabled = !busyAction,
+                                    modifier = Modifier.weight(0.9f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 9.dp),
+                                    border = BorderStroke(1.dp, moveBorderActive)
+                                ) {
+                                    Text("کپی کلید", color = AdminInk, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                }
                             }
+                            Spacer(Modifier.height(6.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                TextButton(
+                                OutlinedButton(
                                     onClick = {
                                         runAction {
                                             BackendApi.adminMoveModelTo(token, model.id, "first")
                                         }
                                     },
-                                    enabled = !busyAction && index > 0
+                                    enabled = !busyAction && canMoveEarlier,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 7.dp),
+                                    border = BorderStroke(1.dp, if (canMoveEarlier) moveBorderActive else moveBorderDisabled)
                                 ) {
-                                    Text("اول", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "اول",
+                                        color = if (canMoveEarlier) AdminInk else AdminMuted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
                                 }
-                                TextButton(
+                                OutlinedButton(
                                     onClick = {
                                         runAction {
                                             BackendApi.adminMoveModel(token, model.id, up = true)
                                         }
                                     },
-                                    enabled = !busyAction && index > 0
+                                    enabled = !busyAction && canMoveEarlier,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 7.dp),
+                                    border = BorderStroke(1.dp, if (canMoveEarlier) moveBorderActive else moveBorderDisabled)
                                 ) {
-                                    Text("بالا", fontSize = 12.sp)
+                                    Text(
+                                        "بالا",
+                                        color = if (canMoveEarlier) AdminInk else AdminMuted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
                                 }
-                                TextButton(
+                                OutlinedButton(
                                     onClick = {
                                         runAction {
                                             BackendApi.adminMoveModel(token, model.id, up = false)
                                         }
                                     },
-                                    enabled = !busyAction && index < models.lastIndex
+                                    enabled = !busyAction && canMoveLater,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 7.dp),
+                                    border = BorderStroke(1.dp, if (canMoveLater) moveBorderActive else moveBorderDisabled)
                                 ) {
-                                    Text("پایین", fontSize = 12.sp)
+                                    Text(
+                                        "پایین",
+                                        color = if (canMoveLater) AdminInk else AdminMuted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
                                 }
-                                TextButton(
+                                OutlinedButton(
                                     onClick = {
                                         runAction {
                                             BackendApi.adminMoveModelTo(token, model.id, "last")
                                         }
                                     },
-                                    enabled = !busyAction && index < models.lastIndex
+                                    enabled = !busyAction && canMoveLater,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 7.dp),
+                                    border = BorderStroke(1.dp, if (canMoveLater) moveBorderActive else moveBorderDisabled)
                                 ) {
-                                    Text("آخر", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "آخر",
+                                        color = if (canMoveLater) AdminInk else AdminMuted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
                                 }
                             }
+                            Spacer(Modifier.height(6.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                TextButton(
+                                OutlinedButton(
                                     onClick = { editingModel = model },
-                                    enabled = !busyAction
+                                    enabled = !busyAction,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                                    border = BorderStroke(1.dp, moveBorderActive)
                                 ) {
-                                    Text("ویرایش", fontSize = 13.sp)
+                                    Text("ویرایش", color = AdminInk, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                                 }
-                                TextButton(
+                                OutlinedButton(
                                     onClick = { deletingModel = model },
-                                    enabled = !busyAction
+                                    enabled = !busyAction,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                                    border = BorderStroke(1.dp, Color(0xFFE9B8B8))
                                 ) {
-                                    Text("حذف", color = AdminRed, fontSize = 13.sp)
+                                    Text("حذف", color = AdminRed, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -1447,7 +1644,7 @@ fun AdminPanelScreen(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "این تنظیم برای همهٔ کاربران اعمال می‌شود. فقط یکی از دو حالت فعال است.",
+                        "این تنظیم برای همهٔ کاربران اعمال می‌شود. فقط یکی از سه حالت فعال است.",
                         color = AdminMuted,
                         fontSize = 12.sp
                     )
@@ -1466,6 +1663,14 @@ fun AdminPanelScreen(
                         selected = inputMode == "vision",
                         enabled = !busyAction,
                         onClick = { changeInputMode("vision") }
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    InputModeOption(
+                        title = "۳) ترکیبی: تصویر + متن OCR",
+                        description = "بعد از برش، متن سؤال روی گوشی استخراج و قابل ویرایش می‌شود، سپس هم تصویر سؤال و هم متن OCR با هم برای مدل ارسال می‌شوند. مدل باید از ورودی تصویری پشتیبانی کند؛ در صورت خطا مدل بعدی امتحان می‌شود.",
+                        selected = inputMode == "both",
+                        enabled = !busyAction,
+                        onClick = { changeInputMode("both") }
                     )
                 }
             }
@@ -1733,7 +1938,12 @@ private fun ConcurrencyTestTab(
     onTextChange: (String, String) -> Unit,
     onSendAll: () -> Unit
 ) {
-    val isOcr = inputMode == "ocr"
+    val needsOcr = inputMode != "vision"
+    val modeLabel = when (inputMode) {
+        "vision" -> "حالت فعلی: ارسال مستقیم تصویر (بدون OCR)"
+        "both" -> "حالت فعلی: ترکیبی (تصویر + متن OCR)"
+        else -> "حالت فعلی: OCR روی گوشی و ارسال متن"
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1771,8 +1981,7 @@ private fun ConcurrencyTestTab(
                 ) {
                     Column {
                         Text(
-                            if (isOcr) "حالت فعلی: OCR روی گوشی و ارسال متن"
-                            else "حالت فعلی: ارسال مستقیم تصویر (بدون OCR)",
+                            modeLabel,
                             color = AdminTeal,
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp
@@ -1853,7 +2062,7 @@ private fun ConcurrencyTestTab(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "برای شروع، از دکمه‌های «دوربین» یا «گالری (چند عکس)» استفاده کنید. هر عکس مثل مسیر اصلی برنامه برش خودکار می‌شود و در حالت OCR متن آن قابل ویرایش است.",
+                        "برای شروع، از دکمه‌های «دوربین» یا «گالری (چند عکس)» استفاده کنید. هر عکس مثل مسیر اصلی برنامه برش خودکار می‌شود و در حالت OCR و ترکیبی متن آن قابل ویرایش است.",
                         color = AdminMuted,
                         fontSize = 12.sp,
                         lineHeight = 19.sp
@@ -2071,7 +2280,7 @@ private fun ConcurrencyItemCard(
                     }
                 }
             }
-            if (inputMode == "ocr") {
+            if (inputMode != "vision") {
                 Spacer(Modifier.height(10.dp))
                 if (!item.ocrError.isNullOrBlank()) {
                     Text(

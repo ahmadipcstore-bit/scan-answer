@@ -7,6 +7,7 @@ const UPDATE_MANIFEST_URLS = [
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const INPUT_MODE_OCR = 'ocr';
 const INPUT_MODE_VISION = 'vision';
+const INPUT_MODE_BOTH = 'both';
 const DEFAULT_TIMEOUT_SECONDS = 30;
 const MIN_TIMEOUT_SECONDS = 10;
 const MAX_TIMEOUT_SECONDS = 120;
@@ -334,6 +335,7 @@ async function requireAdmin(request, env) {
 function normalizeInputMode(value) {
   const mode = String(value ?? '').trim().toLowerCase();
   if (mode === INPUT_MODE_VISION) return INPUT_MODE_VISION;
+  if (mode === INPUT_MODE_BOTH) return INPUT_MODE_BOTH;
   if (mode === INPUT_MODE_OCR) return INPUT_MODE_OCR;
   return '';
 }
@@ -677,7 +679,7 @@ async function handleAsk(request, env) {
     const text = String(body.text ?? '').trim();
     if (!image && !text) return fail('متن سؤال خالی است.', 400);
     if (!image && text.length > 8000) return fail('متن سؤال بیش از حد طولانی است.', 400);
-    const historyQuestion = image ? VISION_QUESTION_PLACEHOLDER : text;
+    const historyQuestion = text || (image ? VISION_QUESTION_PLACEHOLDER : '');
 
     if (!auth.isAdmin) {
       const remaining = Number(auth.user.quota_total) - Number(auth.user.used);
@@ -867,8 +869,15 @@ async function callModel(env, modelRow, text, prompt, options = {}) {
   let userContent;
   if (imageBase64) {
     const imageMime = String(options.imageMime || 'image/jpeg');
+    const instruction = options.visionInstruction || VISION_INSTRUCTION;
+    const ocrText = String(text || '').trim();
+    // Combined mode: send the cropped image together with the editable OCR
+    // text in a single user message so the model can use both.
+    const caption = ocrText
+      ? `${instruction}\n\nمتن استخراج‌شده با OCR از تصویر سؤال:\n${ocrText}`
+      : instruction;
     userContent = [
-      { type: 'text', text: options.visionInstruction || VISION_INSTRUCTION },
+      { type: 'text', text: caption },
       { type: 'image_url', image_url: { url: `data:${imageMime};base64,${imageBase64}` } },
     ];
   } else {
@@ -1334,7 +1343,7 @@ async function handleAdmin(request, env, subPath) {
       }
       if (parts.length === 1 && method === 'GET') {
         const rows = await env.DB.prepare(
-          'SELECT * FROM models ORDER BY position ASC, created_at ASC'
+          'SELECT * FROM models ORDER BY enabled DESC, position ASC, created_at ASC'
         ).all();
         return ok({ models: (rows.results || []).map(publicModel) });
       }
@@ -1447,18 +1456,35 @@ async function handleAdmin(request, env, subPath) {
         const hasUp = typeof body.up === 'boolean';
         if (!hasPosition && !hasUp) return fail('جهت جابه‌جایی نامعتبر است.', 400);
         const rows = await env.DB.prepare(
-          'SELECT id FROM models ORDER BY position ASC, created_at ASC'
+          'SELECT id, enabled FROM models ORDER BY enabled DESC, position ASC, created_at ASC'
         ).all();
         const list = rows.results || [];
         const index = list.findIndex((row) => row.id === id);
         if (index < 0) return fail('مدل پیدا نشد.', 404);
+        // Models are grouped automatically: enabled models first, disabled
+        // models after. Reordering stays inside the same group.
+        const isEnabled = Number(list[index].enabled) === 1;
+        let groupStart = index;
+        while (
+          groupStart > 0 &&
+          (Number(list[groupStart - 1].enabled) === 1) === isEnabled
+        ) {
+          groupStart--;
+        }
+        let groupEnd = index;
+        while (
+          groupEnd < list.length - 1 &&
+          (Number(list[groupEnd + 1].enabled) === 1) === isEnabled
+        ) {
+          groupEnd++;
+        }
         let target;
-        if (position === 'first') target = 0;
-        else if (position === 'last') target = list.length - 1;
+        if (position === 'first') target = groupStart;
+        else if (position === 'last') target = groupEnd;
         else if (position === 'up') target = index - 1;
         else if (position === 'down') target = index + 1;
         else target = hasUp && body.up === true ? index - 1 : index + 1;
-        if (target >= 0 && target < list.length && target !== index) {
+        if (target >= groupStart && target <= groupEnd && target !== index) {
           const item = list.splice(index, 1)[0];
           list.splice(target, 0, item);
           const now = Date.now();

@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RotateRight
@@ -93,7 +94,9 @@ private val CameraInk = Color(0xFF102A43)
 @Composable
 fun CameraScreen(
     onCaptured: (Uri) -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    hasPreviousAnswer: Boolean = false,
+    onViewPrevious: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val theme = LocalAppTheme.current
@@ -225,6 +228,34 @@ fun CameraScreen(
                     .align(Alignment.Center)
                     .padding(24.dp)
             )
+        }
+
+        if (hasPreviousAnswer) {
+            OutlinedButton(
+                onClick = onViewPrevious,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 72.dp),
+                shape = RoundedCornerShape(theme.buttonCorner),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = theme.card.copy(alpha = 0.94f),
+                    contentColor = theme.ink
+                )
+            ) {
+                Icon(
+                    Icons.Filled.History,
+                    contentDescription = null,
+                    tint = theme.ink,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.size(6.dp))
+                Text(
+                    "مشاهده جواب قبلی",
+                    color = theme.ink,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+            }
         }
 
         // Pick an existing photo from the gallery (works without camera permission).

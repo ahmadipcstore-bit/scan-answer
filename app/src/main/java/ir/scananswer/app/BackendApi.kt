@@ -43,6 +43,12 @@ fun sanitizeThemeId(value: String?): String = when (value?.trim()?.lowercase()) 
 fun sanitizeTimeoutSeconds(value: Int): Int =
     value.coerceIn(MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS)
 
+fun sanitizeInputMode(value: String?): String = when (value?.trim()?.lowercase()) {
+    "vision" -> "vision"
+    "both" -> "both"
+    else -> "ocr"
+}
+
 data class Session(
     val nationalCode: String,
     val name: String = "",
@@ -251,6 +257,26 @@ object BackendApi {
         return parseAskResult(data)
     }
 
+    suspend fun askBoth(
+        token: String,
+        text: String,
+        imageBase64: String,
+        imageMime: String = "image/jpeg",
+        timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
+    ): AskResult {
+        val data = request(
+            "POST",
+            "/api/ask",
+            token = token,
+            body = JSONObject()
+                .put("text", text)
+                .put("imageBase64", imageBase64)
+                .put("imageMime", imageMime),
+            timeoutSeconds = timeoutSeconds
+        )
+        return parseAskResult(data)
+    }
+
     private fun parseAskResult(data: JSONObject): AskResult = AskResult(
         answer = data.optString("answer"),
         quotaRemaining = data.optInt("quotaRemaining", 0),
@@ -320,7 +346,7 @@ object BackendApi {
         val data = request("GET", "/api/admin/settings", token = token)
         return AdminSettings(
             systemPrompt = data.optString("systemPrompt"),
-            inputMode = data.optString("inputMode", "ocr").takeIf { it == "vision" } ?: "ocr",
+            inputMode = sanitizeInputMode(data.optString("inputMode", "ocr")),
             theme = sanitizeThemeId(data.optString("theme", "classic")),
             timeoutSeconds = sanitizeTimeoutSeconds(data.optInt("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS))
         )
@@ -531,11 +557,10 @@ object BackendApi {
         imageMime: String = "image/jpeg"
     ): ConcurrencyAskResult {
         val body = JSONObject()
+        if (text.isNotBlank()) body.put("text", text)
         if (imageBase64.isNotBlank()) {
             body.put("imageBase64", imageBase64)
             body.put("imageMime", imageMime)
-        } else {
-            body.put("text", text)
         }
         val data = requestNoTimeout(
             "POST",
@@ -699,7 +724,7 @@ object BackendApi {
         quotaTotal = o.optInt("quotaTotal", 0),
         quotaRemaining = o.optInt("quotaRemaining", 0),
         isAdmin = o.optBoolean("isAdmin", false),
-        inputMode = o.optString("inputMode", "ocr").takeIf { it == "vision" } ?: "ocr",
+        inputMode = sanitizeInputMode(o.optString("inputMode", "ocr")),
         theme = sanitizeThemeId(o.optString("theme", "classic")),
         timeoutSeconds = sanitizeTimeoutSeconds(o.optInt("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS))
     )

@@ -1,7 +1,7 @@
 {
-  "versionCode": 27,
-  "versionName": "0.20.0",
-  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.20.0/ScanAnswer-v0.20.0-release.apk",
-  "sha256": "c094f18646838b029cd7df37b88252eb03544fdd31195390cd5e2c984bb0d2a9",
-  "notes": "نسخهٔ ۰.۲۰.۰ — بخش «تست همزمانی» در پنل مدیریت: افزودن چند عکس با دوربین یا گالری و برش خودکار، ارسال هم‌زمان همهٔ عکس‌ها یا متن‌های OCR به مدل‌های فعال بدون محدودیت زمانی، و نمایش زمان پاسخ و جواب هر مورد کنار آن."
+  "versionCode": 28,
+  "versionName": "0.21.0",
+  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.21.0/ScanAnswer-v0.21.0-release.apk",
+  "sha256": "b8920e0fce2cedb16d13d96bd27999d208816a15569ed24d9a7ddf4d0fbd2cf9",
+  "notes": "نسخهٔ ۰.۲۱.۰ — حالت ترکیبی (تصویر + متن OCR)، چیدمان خودکار موارد فعال در بالای فهرست پنل مدیریت با کارت‌ها و دکمه‌های خوانا و راهنمای رنگی، و دکمهٔ «مشاهده جواب قبلی» پس از ارسال سؤال بعدی."
 }

@@ -66,6 +66,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -150,6 +151,8 @@ class MainActivity : ComponentActivity() {
 
 private enum class Screen { Login, Home, History, Camera, Crop, Preview, Admin }
 
+private data class PreviousQa(val question: String, val answer: String)
+
 private val BouncySpring = spring<Float>(
     dampingRatio = 0.38f,
     stiffness = 240f
@@ -181,7 +184,7 @@ private fun sessionFromJson(raw: String?): Session? {
             quotaTotal = o.optInt("quotaTotal", 0),
             quotaRemaining = o.optInt("quotaRemaining", 0),
             isAdmin = o.optBoolean("isAdmin", false),
-            inputMode = o.optString("inputMode", "ocr").takeIf { it == "vision" } ?: "ocr",
+            inputMode = sanitizeInputMode(o.optString("inputMode", "ocr")),
             theme = sanitizeThemeId(o.optString("theme", "classic")),
             timeoutSeconds = sanitizeTimeoutSeconds(
                 o.optInt("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS)
@@ -320,6 +323,9 @@ private fun ScanAnswerApp() {
     var screen by remember { mutableStateOf(if (hasSavedAuth) Screen.Home else Screen.Login) }
     var previewUri by remember { mutableStateOf<Uri?>(null) }
     var answer by remember { mutableStateOf<String?>(null) }
+    var currentQuestion by remember { mutableStateOf("") }
+    var previousQa by remember { mutableStateOf<PreviousQa?>(null) }
+    var showPreviousAnswer by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
     var capturedUri by remember { mutableStateOf<Uri?>(null) }
@@ -345,6 +351,9 @@ private fun ScanAnswerApp() {
         setAuth(null, null)
         previewUri = null
         answer = null
+        currentQuestion = ""
+        previousQa = null
+        showPreviousAnswer = false
         capturedUri = null
         sending = false
         errorText = message
@@ -437,9 +446,13 @@ private fun ScanAnswerApp() {
             sending = true
             timeoutPrompt = null
             errorText = null
+            val hasText = text.isNotBlank()
             busyInfo = BusyInfo(
-                message = if (imageUri != null) "در حال ارسال تصویر سؤال و دریافت پاسخ از سرور…"
-                else "در حال ارسال سؤال و دریافت پاسخ از سرور…",
+                message = when {
+                    imageUri != null && hasText -> "در حال ارسال تصویر و متن سؤال برای دریافت پاسخ…"
+                    imageUri != null -> "در حال ارسال تصویر سؤال و دریافت پاسخ از سرور…"
+                    else -> "در حال ارسال سؤال و دریافت پاسخ از سرور…"
+                },
                 timeoutSeconds = waitSeconds
             )
             try {
@@ -447,12 +460,19 @@ private fun ScanAnswerApp() {
                     val base64 = withContext(Dispatchers.IO) {
                         encodeImageBase64ForUpload(context, imageUri)
                     }
-                    BackendApi.askImage(token, base64, timeoutSeconds = waitSeconds)
+                    if (hasText) {
+                        BackendApi.askBoth(token, text, base64, timeoutSeconds = waitSeconds)
+                    } else {
+                        BackendApi.askImage(token, base64, timeoutSeconds = waitSeconds)
+                    }
                 } else {
                     BackendApi.ask(token, text, timeoutSeconds = waitSeconds)
                 }
                 if (authToken == token) {
                     answer = result.answer
+                    currentQuestion = text.trim().ifBlank {
+                        if (imageUri != null) "سؤال تصویری (بدون متن)" else "سؤال بدون متن"
+                    }
                     session?.let { existing ->
                         val updated = existing.copy(quotaRemaining = result.quotaRemaining)
                         session = updated
@@ -576,6 +596,8 @@ private fun ScanAnswerApp() {
                     HomeScreen(
                         session = current,
                         errorText = errorText,
+                        hasPreviousAnswer = previousQa != null,
+                        onViewPrevious = { showPreviousAnswer = true },
                         onScan = { openCamera() },
                         onHistory = { screen = Screen.History },
                         onAdmin = { screen = Screen.Admin },
@@ -614,6 +636,8 @@ private fun ScanAnswerApp() {
             }
 
             Screen.Camera -> CameraScreen(
+                hasPreviousAnswer = previousQa != null,
+                onViewPrevious = { showPreviousAnswer = true },
                 onCaptured = { uri ->
                     capturedUri = uri
                     screen = Screen.Crop
@@ -635,6 +659,7 @@ private fun ScanAnswerApp() {
                         onCropped = { croppedUri ->
                             previewUri = croppedUri
                             answer = null
+                            currentQuestion = ""
                             errorText = null
                             screen = Screen.Preview
                         },
@@ -664,10 +689,13 @@ private fun ScanAnswerApp() {
                             quotaRemaining = current.quotaRemaining,
                             isAdmin = current.isAdmin,
                             inputMode = current.inputMode,
+                            hasPreviousAnswer = previousQa != null,
+                            onViewPrevious = { showPreviousAnswer = true },
                             onOcr = { runLocalOcr(it) },
                             onRescan = {
                                 if (!sending) {
                                     answer = null
+                                    currentQuestion = ""
                                     openCamera()
                                 }
                             },
@@ -675,6 +703,7 @@ private fun ScanAnswerApp() {
                                 if (!sending) {
                                     previewUri = null
                                     answer = null
+                                    currentQuestion = ""
                                     errorText = null
                                     screen = Screen.Home
                                 }
@@ -685,7 +714,8 @@ private fun ScanAnswerApp() {
                                     if (token == null) {
                                         endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
                                     } else {
-                                        attemptAsk(token, ocrText)
+                                        val sendImage = session?.inputMode == "both"
+                                        attemptAsk(token, ocrText, imageUri = if (sendImage) uri else null)
                                     }
                                 }
                             },
@@ -702,7 +732,15 @@ private fun ScanAnswerApp() {
                             onNextQuestion = {
                                 if (!sending) {
                                     if (current.isAdmin || current.quotaRemaining > 0) {
+                                        val finishedAnswer = answer
+                                        if (!finishedAnswer.isNullOrBlank()) {
+                                            previousQa = PreviousQa(
+                                                question = currentQuestion.ifBlank { "سؤال بدون متن" },
+                                                answer = finishedAnswer
+                                            )
+                                        }
                                         answer = null
+                                        currentQuestion = ""
                                         openCamera()
                                     } else {
                                         errorText = "سهمیه شما تمام شده است."
@@ -733,7 +771,7 @@ private fun ScanAnswerApp() {
                             session?.let { existing ->
                                 val updated = existing.copy(
                                     theme = sanitizeThemeId(themeId),
-                                    inputMode = mode,
+                                    inputMode = sanitizeInputMode(mode),
                                     timeoutSeconds = sanitizeTimeoutSeconds(waitSeconds)
                                 )
                                 session = updated
@@ -743,6 +781,15 @@ private fun ScanAnswerApp() {
                         onOcr = { uri -> runLocalOcr(uri) }
                     )
                 }
+            }
+        }
+
+        previousQa?.let { previous ->
+            if (showPreviousAnswer) {
+                PreviousAnswerDialog(
+                    previous = previous,
+                    onDismiss = { showPreviousAnswer = false }
+                )
             }
         }
 
@@ -1011,6 +1058,8 @@ private fun LoginScreen(
 private fun HomeScreen(
     session: Session,
     errorText: String?,
+    hasPreviousAnswer: Boolean,
+    onViewPrevious: () -> Unit,
     onScan: () -> Unit,
     onHistory: () -> Unit,
     onAdmin: () -> Unit,
@@ -1056,6 +1105,21 @@ private fun HomeScreen(
                 theme, session, homeTitle, hasCustomName, hasQuota, progress, errorText,
                 onScan, onHistory, onAdmin, onLogout
             )
+        }
+        if (hasPreviousAnswer) {
+            Spacer(Modifier.height(14.dp))
+            ThemedOutlinedButton(
+                theme = theme,
+                text = "مشاهده جواب قبلی",
+                modifier = Modifier.fillMaxWidth(),
+                icon = {
+                    Icon(
+                        Icons.Filled.History,
+                        contentDescription = null,
+                        tint = theme.ink
+                    )
+                }
+            ) { onViewPrevious() }
         }
     }
 }
@@ -1715,6 +1779,8 @@ private fun PreviewScreen(
     quotaRemaining: Int,
     isAdmin: Boolean,
     inputMode: String,
+    hasPreviousAnswer: Boolean,
+    onViewPrevious: () -> Unit,
     onOcr: suspend (Uri) -> BinaOcr.OcrResult,
     onRescan: () -> Unit,
     onCancel: () -> Unit,
@@ -1876,6 +1942,23 @@ private fun PreviewScreen(
             }
         }
 
+        if (hasPreviousAnswer) {
+            Spacer(Modifier.height(12.dp))
+            ThemedOutlinedButton(
+                theme = theme,
+                text = "مشاهده جواب قبلی",
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !sending,
+                icon = {
+                    Icon(
+                        Icons.Filled.History,
+                        contentDescription = null,
+                        tint = theme.ink
+                    )
+                }
+            ) { onViewPrevious() }
+        }
+
         if (errorText != null) {
             Spacer(Modifier.height(14.dp))
             Text(
@@ -1885,7 +1968,7 @@ private fun PreviewScreen(
             )
         }
 
-        // 2) Extracted text above the image preview (OCR mode only).
+        // 2) Extracted text above the image preview (OCR and combined modes).
         if (!isVision) {
             Spacer(Modifier.height(18.dp))
             AnimatedVisibility(visible = entered, enter = bouncyEnter) {
@@ -1999,6 +2082,96 @@ private fun PreviewScreen(
             }
         }
     }
+}
+
+@Composable
+private fun PreviousAnswerDialog(
+    previous: PreviousQa,
+    onDismiss: () -> Unit
+) {
+    val theme = LocalAppTheme.current
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = theme.card,
+        shape = RoundedCornerShape(theme.cardCorner),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Filled.History,
+                    contentDescription = null,
+                    tint = theme.primary
+                )
+                Spacer(Modifier.size(8.dp))
+                Text(
+                    "جواب قبلی",
+                    color = theme.ink,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 20.sp
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    "سؤال قبلی",
+                    color = theme.primary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    previous.question,
+                    color = theme.ink,
+                    fontSize = 14.sp,
+                    lineHeight = 24.sp
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "پاسخ قبلی",
+                    color = theme.success,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+                Spacer(Modifier.height(4.dp))
+                SelectionContainer {
+                    Text(
+                        previous.answer,
+                        color = theme.ink,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = 32.sp
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = {
+                        copyPlainText(context, "پاسخ قبلی", previous.answer)
+                    }) {
+                        Text("کپی پاسخ", color = theme.primary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                    TextButton(onClick = {
+                        sharePlainText(
+                            context,
+                            "جواب قبلی",
+                            "سؤال:\n${previous.question}\n\nپاسخ:\n${previous.answer}"
+                        )
+                    }) {
+                        Text("اشتراک‌گذاری", color = theme.primary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("بستن", color = theme.primary, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
 }
 
 @Composable
