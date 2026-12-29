@@ -1,6 +1,12 @@
 package ir.scananswer.app
 
+import android.graphics.Bitmap
+import android.net.Uri
 import android.os.SystemClock
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -14,13 +20,20 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -36,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -43,6 +57,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -50,20 +66,57 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import java.util.UUID
 
 private val AdminTeal = Color(0xFF0AA6A6)
 private val AdminInk = Color(0xFF102A43)
 private val AdminMuted = Color(0xFF627D98)
 private val AdminBg = Color(0xFFF4FAFA)
 private val AdminRed = Color(0xFFC62828)
+private val AdminGreen = Color(0xFF1B7F3B)
+
+private data class ConcurrencyItem(
+    val id: String,
+    val uri: Uri,
+    val text: String = "",
+    val ocrDone: Boolean = false,
+    val ocrError: String? = null,
+    val status: String = "ready",
+    val startedAt: Long = 0L,
+    val elapsedMs: Long = 0L,
+    val answer: String = "",
+    val error: String = "",
+    val modelLabel: String = ""
+)
+
+private fun formatConcurrencyElapsed(ms: Long): String {
+    val safe = ms.coerceAtLeast(0L)
+    if (safe < 1000L) {
+        return toPersianDigits(safe.toString()) + " میلی‌ثانیه"
+    }
+    val seconds = safe / 1000.0
+    if (seconds < 60.0) {
+        return toPersianDigits(String.format(Locale.US, "%.1f", seconds)) + " ثانیه"
+    }
+    val minutes = (safe / 60000L).toInt()
+    val remainingSeconds = ((safe % 60000L) / 1000L).toInt()
+    return toPersianDigits(minutes.toString()) + " دقیقه و " +
+        toPersianDigits(remainingSeconds.toString()) + " ثانیه"
+}
 
 @Composable
 fun AdminPanelScreen(
     token: String,
     onAuthExpired: () -> Unit,
     onBack: () -> Unit,
-    onSettingsChanged: (themeId: String, inputMode: String, timeoutSeconds: Int) -> Unit
+    onSettingsChanged: (themeId: String, inputMode: String, timeoutSeconds: Int) -> Unit,
+    onOcr: suspend (Uri) -> BinaOcr.OcrResult
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -102,6 +155,19 @@ fun AdminPanelScreen(
     var showAddUser by remember { mutableStateOf(false) }
     var editingUser by remember { mutableStateOf<AppUser?>(null) }
     var deletingUser by remember { mutableStateOf<AppUser?>(null) }
+
+    var concurrencyItems by remember { mutableStateOf<List<ConcurrencyItem>>(emptyList()) }
+    var concurrencyRunning by remember { mutableStateOf(false) }
+    var concurrencyTick by remember { mutableStateOf(0L) }
+    var concurrencyCameraOpen by remember { mutableStateOf(false) }
+    var concurrencyCropQueue by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    val concurrencyGalleryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetMultipleContents()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            concurrencyCropQueue = concurrencyCropQueue + uris
+        }
+    }
 
     var showAddModel by remember { mutableStateOf(false) }
     var showBulkAddModel by remember { mutableStateOf(false) }
@@ -236,6 +302,156 @@ fun AdminPanelScreen(
         }
     }
 
+    fun updateConcurrencyItem(id: String, transform: (ConcurrencyItem) -> ConcurrencyItem) {
+        concurrencyItems = concurrencyItems.map { item ->
+            if (item.id == id) transform(item) else item
+        }
+    }
+
+    fun addCroppedConcurrencyImage(croppedUri: Uri) {
+        val modeAtAdd = inputMode
+        scope.launch {
+            var text = ""
+            var ocrDone = false
+            var ocrError: String? = null
+            if (modeAtAdd == "ocr") {
+                try {
+                    val result = onOcr(croppedUri)
+                    text = result.text
+                    ocrDone = true
+                } catch (e: Exception) {
+                    ocrError = "خواندن متن ناموفق بود: ${e.message ?: "خطای نامشخص"}"
+                    ocrDone = true
+                }
+            }
+            concurrencyItems = concurrencyItems + ConcurrencyItem(
+                id = UUID.randomUUID().toString(),
+                uri = croppedUri,
+                text = text,
+                ocrDone = ocrDone,
+                ocrError = ocrError
+            )
+            concurrencyCropQueue = concurrencyCropQueue.drop(1)
+        }
+    }
+
+    fun sendConcurrencyTests() {
+        if (concurrencyRunning || concurrencyItems.isEmpty()) return
+        val snapshot = concurrencyItems
+        val sendMode = inputMode
+        val startedAll = SystemClock.elapsedRealtime()
+        concurrencyRunning = true
+        concurrencyTick = startedAll
+        concurrencyItems = snapshot.map {
+            it.copy(
+                status = "running",
+                startedAt = startedAll,
+                elapsedMs = 0L,
+                answer = "",
+                error = "",
+                modelLabel = ""
+            )
+        }
+        scope.launch {
+            try {
+                coroutineScope {
+                    snapshot.forEach { item ->
+                        launch {
+                            try {
+                                if (sendMode == "vision") {
+                                    val base64 = withContext(Dispatchers.IO) {
+                                        encodeImageBase64ForUpload(context, item.uri)
+                                    }
+                                    val result = BackendApi.adminConcurrencyAsk(
+                                        token = token,
+                                        imageBase64 = base64,
+                                        imageMime = "image/jpeg"
+                                    )
+                                    val elapsed = SystemClock.elapsedRealtime() - startedAll
+                                    updateConcurrencyItem(item.id) {
+                                        it.copy(
+                                            status = "success",
+                                            elapsedMs = elapsed,
+                                            answer = result.answer,
+                                            modelLabel = result.modelLabel
+                                        )
+                                    }
+                                } else {
+                                    var effectiveText = item.text
+                                    if (!item.ocrDone) {
+                                        val ocr = onOcr(item.uri)
+                                        effectiveText = ocr.text
+                                        updateConcurrencyItem(item.id) {
+                                            it.copy(
+                                                text = ocr.text,
+                                                ocrDone = true,
+                                                ocrError = null
+                                            )
+                                        }
+                                    }
+                                    if (effectiveText.isBlank()) {
+                                        throw IllegalStateException("متن سؤال خالی است.")
+                                    }
+                                    val result = BackendApi.adminConcurrencyAsk(
+                                        token = token,
+                                        text = effectiveText
+                                    )
+                                    val elapsed = SystemClock.elapsedRealtime() - startedAll
+                                    updateConcurrencyItem(item.id) {
+                                        it.copy(
+                                            status = "success",
+                                            elapsedMs = elapsed,
+                                            answer = result.answer,
+                                            modelLabel = result.modelLabel
+                                        )
+                                    }
+                                }
+                            } catch (e: ApiException) {
+                                if (e.statusCode == 401) onAuthExpired()
+                                val elapsed = SystemClock.elapsedRealtime() - startedAll
+                                updateConcurrencyItem(item.id) {
+                                    it.copy(
+                                        status = "error",
+                                        elapsedMs = elapsed,
+                                        error = e.message ?: "ارسال ناموفق بود."
+                                    )
+                                }
+                            } catch (e: Exception) {
+                                val elapsed = SystemClock.elapsedRealtime() - startedAll
+                                updateConcurrencyItem(item.id) {
+                                    it.copy(
+                                        status = "error",
+                                        elapsedMs = elapsed,
+                                        error = e.message ?: "ارسال ناموفق بود."
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                concurrencyRunning = false
+                concurrencyTick = SystemClock.elapsedRealtime()
+            }
+        }
+    }
+
+    LaunchedEffect(concurrencyRunning) {
+        while (concurrencyRunning) {
+            concurrencyTick = SystemClock.elapsedRealtime()
+            delay(100)
+        }
+        concurrencyTick = SystemClock.elapsedRealtime()
+    }
+
+    BackHandler(enabled = concurrencyCameraOpen || concurrencyCropQueue.isNotEmpty()) {
+        if (concurrencyCameraOpen) {
+            concurrencyCameraOpen = false
+        } else {
+            concurrencyCropQueue = emptyList()
+        }
+    }
+
     LaunchedEffect(questionsReloadKey) {
         questionsLoading = true
         try {
@@ -281,6 +497,30 @@ fun AdminPanelScreen(
         } finally {
             loading = false
         }
+    }
+
+    if (concurrencyCameraOpen) {
+        CameraScreen(
+            onCaptured = { uri ->
+                concurrencyCameraOpen = false
+                concurrencyCropQueue = listOf(uri) + concurrencyCropQueue
+            },
+            onCancel = { concurrencyCameraOpen = false }
+        )
+        return
+    }
+    if (concurrencyCropQueue.isNotEmpty()) {
+        CropScreen(
+            uri = concurrencyCropQueue.first(),
+            useTextBoundsFallback = inputMode != "vision",
+            onCropped = { cropped -> addCroppedConcurrencyImage(cropped) },
+            onRetake = {
+                concurrencyCropQueue = concurrencyCropQueue.drop(1)
+                concurrencyCameraOpen = true
+            },
+            onCancel = { concurrencyCropQueue = emptyList() }
+        )
+        return
     }
 
     Box(modifier = Modifier.fillMaxSize().background(AdminBg)) {
@@ -397,7 +637,8 @@ fun AdminPanelScreen(
                     AdminTabChip("کاربران", activeTab == 0) { activeTab = 0 }
                     AdminTabChip("مدل‌ها", activeTab == 1) { activeTab = 1 }
                     AdminTabChip("سؤال‌ها", activeTab == 2) { activeTab = 2 }
-                    AdminTabChip("تنظیمات", activeTab == 3) { activeTab = 3 }
+                    AdminTabChip("تست همزمانی", activeTab == 3) { activeTab = 3 }
+                    AdminTabChip("تنظیمات", activeTab == 4) { activeTab = 4 }
                 }
                 Spacer(Modifier.height(4.dp))
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -999,6 +1240,24 @@ fun AdminPanelScreen(
 
                         }
 
+                        3 -> ConcurrencyTestTab(
+                            items = concurrencyItems,
+                            running = concurrencyRunning,
+                            inputMode = inputMode,
+                            enabledModelCount = models.count { it.enabled },
+                            tick = concurrencyTick,
+                            onAddCamera = { concurrencyCameraOpen = true },
+                            onAddGallery = { concurrencyGalleryLauncher.launch("image/*") },
+                            onRemove = { id ->
+                                concurrencyItems = concurrencyItems.filterNot { it.id == id }
+                            },
+                            onClear = { concurrencyItems = emptyList() },
+                            onTextChange = { id, value ->
+                                updateConcurrencyItem(id) { it.copy(text = value) }
+                            },
+                            onSendAll = { sendConcurrencyTests() }
+                        )
+
                         else -> Column(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -1457,6 +1716,433 @@ fun AdminPanelScreen(
             results = results,
             onDismiss = { promptTestResults = null }
         )
+    }
+}
+
+@Composable
+private fun ConcurrencyTestTab(
+    items: List<ConcurrencyItem>,
+    running: Boolean,
+    inputMode: String,
+    enabledModelCount: Int,
+    tick: Long,
+    onAddCamera: () -> Unit,
+    onAddGallery: () -> Unit,
+    onRemove: (String) -> Unit,
+    onClear: () -> Unit,
+    onTextChange: (String, String) -> Unit,
+    onSendAll: () -> Unit
+) {
+    val isOcr = inputMode == "ocr"
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(bottom = 18.dp)
+    ) {
+        Spacer(Modifier.height(6.dp))
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    "تست همزمانی",
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = AdminInk
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "چند عکس با دوربین یا گالری اضافه کنید؛ برش خودکار مثل مسیر معمولی انجام می‌شود. با «ارسال همزمان» همهٔ عکس‌ها یا متن‌های OCR هم‌زمان به مدل‌های فعال ارسال می‌شوند؛ بدون محدودیت زمانی و زمان پاسخ و جواب هر مورد کنار آن نمایش داده می‌شود.",
+                    color = AdminMuted,
+                    fontSize = 12.sp,
+                    lineHeight = 19.sp
+                )
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFFEAF6F6))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Column {
+                        Text(
+                            if (isOcr) "حالت فعلی: OCR روی گوشی و ارسال متن"
+                            else "حالت فعلی: ارسال مستقیم تصویر (بدون OCR)",
+                            color = AdminTeal,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            "مدل‌های فعال: ${toPersianDigits(enabledModelCount.toString())}" +
+                                if (enabledModelCount == 0) " — ابتدا از تب مدل‌ها یک مدل را فعال کنید." else "",
+                            color = if (enabledModelCount == 0) AdminRed else AdminMuted,
+                            fontWeight = if (enabledModelCount == 0) FontWeight.Bold else FontWeight.Normal,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onAddCamera,
+                        enabled = !running,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.CameraAlt,
+                            contentDescription = null,
+                            tint = AdminInk,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "دوربین",
+                            color = AdminInk,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onAddGallery,
+                        enabled = !running,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.PhotoLibrary,
+                            contentDescription = null,
+                            tint = AdminInk,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "گالری (چند عکس)",
+                            color = AdminInk,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        if (items.isEmpty()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Text(
+                        "هنوز عکسی اضافه نشده است.",
+                        color = AdminInk,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "برای شروع، از دکمه‌های «دوربین» یا «گالری (چند عکس)» استفاده کنید. هر عکس مثل مسیر اصلی برنامه برش خودکار می‌شود و در حالت OCR متن آن قابل ویرایش است.",
+                        color = AdminMuted,
+                        fontSize = 12.sp,
+                        lineHeight = 19.sp
+                    )
+                }
+            }
+        } else {
+            val successCount = items.count { it.status == "success" }
+            val errorCount = items.count { it.status == "error" }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "${toPersianDigits(items.size.toString())} عکس",
+                    color = AdminInk,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 14.sp
+                )
+                Text(
+                    "موفق: ${toPersianDigits(successCount.toString())} • خطا: ${toPersianDigits(errorCount.toString())}",
+                    color = AdminMuted,
+                    fontSize = 12.sp
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = onSendAll,
+                enabled = !running && items.isNotEmpty() && enabledModelCount > 0,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AdminTeal,
+                    contentColor = Color.White,
+                    disabledContainerColor = AdminTeal.copy(alpha = 0.35f),
+                    disabledContentColor = Color.White
+                )
+            ) {
+                if (running) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = Color.White,
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "در حال ارسال همزمان…",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 16.sp
+                    )
+                } else {
+                    Text(
+                        "ارسال همزمان",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 16.sp
+                    )
+                }
+            }
+            if (running) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "در حال دریافت پاسخ‌ها؛ بدون محدودیت زمانی…",
+                    color = AdminMuted,
+                    fontSize = 12.sp
+                )
+            } else if (items.any { it.status == "success" || it.status == "error" }) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "برای اجرای مجدد روی «ارسال همزمان» بزنید.",
+                    color = AdminMuted,
+                    fontSize = 12.sp
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            items.forEachIndexed { index, item ->
+                ConcurrencyItemCard(
+                    index = index,
+                    item = item,
+                    running = running,
+                    inputMode = inputMode,
+                    tick = tick,
+                    onRemove = { onRemove(item.id) },
+                    onTextChange = { value -> onTextChange(item.id, value) }
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            TextButton(
+                onClick = onClear,
+                enabled = !running
+            ) {
+                Text(
+                    "پاک کردن همه",
+                    color = AdminRed,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConcurrencyItemCard(
+    index: Int,
+    item: ConcurrencyItem,
+    running: Boolean,
+    inputMode: String,
+    tick: Long,
+    onRemove: () -> Unit,
+    onTextChange: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val thumb by produceState<Bitmap?>(initialValue = null, item.uri) {
+        value = withContext(Dispatchers.IO) {
+            decodeOrientedBitmap(context, item.uri, maxDimension = 360)
+        }
+    }
+    val elapsed = if (item.status == "running") {
+        (tick - item.startedAt).coerceAtLeast(0L)
+    } else {
+        item.elapsedMs
+    }
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 5.dp),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(68.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(AdminBg),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val bitmap = thumb
+                    if (bitmap != null) {
+                        Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = "عکس ${index + 1}",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = AdminTeal,
+                            strokeWidth = 2.dp
+                        )
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "عکس ${toPersianDigits((index + 1).toString())}",
+                        color = AdminInk,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 15.sp
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    when (item.status) {
+                        "running" -> Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                color = AdminTeal,
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "در حال ارسال… ${formatConcurrencyElapsed(elapsed)}",
+                                color = AdminTeal,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                        }
+                        "success" -> Text(
+                            "زمان پاسخ: ${formatConcurrencyElapsed(item.elapsedMs)}" +
+                                if (item.modelLabel.isNotBlank()) " • ${item.modelLabel}" else "",
+                            color = AdminGreen,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                        "error" -> Text(
+                            "ناموفق پس از ${formatConcurrencyElapsed(item.elapsedMs)}",
+                            color = AdminRed,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                        else -> Text(
+                            "آماده برای ارسال",
+                            color = AdminMuted,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+                if (!running) {
+                    IconButton(
+                        onClick = onRemove,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.Delete,
+                            contentDescription = "حذف عکس",
+                            tint = AdminRed,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+            if (inputMode == "ocr") {
+                Spacer(Modifier.height(10.dp))
+                if (!item.ocrError.isNullOrBlank()) {
+                    Text(
+                        item.ocrError ?: "",
+                        color = AdminRed,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                OutlinedTextField(
+                    value = item.text,
+                    onValueChange = onTextChange,
+                    enabled = !running,
+                    label = { Text("متن OCR (قابل ویرایش)") },
+                    minLines = 2,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                )
+            }
+            if (item.status == "success") {
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFFEAF7EF))
+                        .padding(12.dp)
+                ) {
+                    Text(
+                        "پاسخ دریافتی",
+                        color = AdminGreen,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    SelectionContainer {
+                        Text(
+                            item.answer,
+                            color = AdminInk,
+                            fontSize = 14.sp,
+                            lineHeight = 24.sp
+                        )
+                    }
+                }
+            } else if (item.status == "error") {
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFFFFF5F5))
+                        .padding(12.dp)
+                ) {
+                    Text(
+                        "خطا",
+                        color = AdminRed,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        item.error.ifBlank { "ارسال ناموفق بود." },
+                        color = AdminRed,
+                        fontSize = 13.sp,
+                        lineHeight = 21.sp
+                    )
+                }
+            }
+        }
     }
 }
 

@@ -851,7 +851,9 @@ async function getSystemPrompt(env) {
 }
 
 async function callModel(env, modelRow, text, prompt, options = {}) {
-  const timeoutMs = Math.max(1000, Number(options.timeoutMs) || 13_000);
+  const timeoutMs = options.timeoutMs === 0
+    ? 0
+    : Math.max(1000, Number(options.timeoutMs) || 13_000);
   const base = String(modelRow.base_url || '').trim().replace(/\/+$/, '');
   if (!base) throw new AiError('آدرس سرویس تنظیم نشده است.', 'error');
   const endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
@@ -886,12 +888,15 @@ async function callModel(env, modelRow, text, prompt, options = {}) {
 
   let response;
   try {
-    response = await fetch(endpoint, {
+    const requestInit = {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    };
+    // timeoutMs === 0 means no time limit for this call (used by the admin
+    // concurrency test so slow answers are never cut off).
+    if (timeoutMs > 0) requestInit.signal = AbortSignal.timeout(timeoutMs);
+    response = await fetch(endpoint, requestInit);
   } catch (err) {
     if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
       throw new AiError('زمان پاسخ سرویس به پایان رسید.', 'timeout');
@@ -1465,6 +1470,65 @@ async function handleAdmin(request, env, subPath) {
         }
         return ok();
       }
+    }
+
+    if (section === 'concurrency' && parts.length === 2 && parts[1] === 'ask' && method === 'POST') {
+      const body = await readJson(request);
+      const image = parseImagePayload(body);
+      const text = String(body.text ?? '').trim();
+      if (!image && !text) return fail('متن سؤال خالی است.', 400);
+      if (!image && text.length > 8000) return fail('متن سؤال بیش از حد طولانی است.', 400);
+      const rows = await env.DB.prepare(
+        'SELECT * FROM models WHERE enabled = 1 ORDER BY position ASC, created_at ASC'
+      ).all();
+      const models = rows.results || [];
+      if (models.length === 0) {
+        return fail('هنوز هیچ مدلی اضافه یا فعال نشده است.', 503);
+      }
+      const systemPrompt = await getSystemPrompt(env);
+      const startedAt = Date.now();
+      let answer = '';
+      let usedModel = null;
+      let lastError = null;
+      for (const model of models) {
+        try {
+          const candidate = await callModel(env, model, text, systemPrompt, {
+            // No time limit for the admin concurrency test.
+            timeoutMs: 0,
+            imageBase64: image ? image.base64 : '',
+            imageMime: image ? image.mime : 'image/jpeg',
+          });
+          if (candidate) {
+            answer = candidate;
+            usedModel = model;
+            break;
+          }
+        } catch (err) {
+          lastError = err;
+          console.warn(
+            'Concurrency test model failed:',
+            model.id,
+            err && err.message ? err.message : err
+          );
+        }
+      }
+      const latencyMs = Date.now() - startedAt;
+      if (!answer || !usedModel) {
+        const detail = lastError && lastError.message ? lastError.message : 'نامشخص';
+        const timedOut = lastError && lastError.kind === 'timeout';
+        return fail(
+          `هیچ‌کدام از مدل‌های فعال پاسخ ندادند. آخرین خطا: ${detail}`,
+          timedOut ? 504 : 502
+        );
+      }
+      // Concurrency tests are isolated: they do not consume user quota,
+      // touch answer cache/history, or change model cooldowns/statistics.
+      return ok({
+        answer,
+        latencyMs,
+        modelLabel: String(usedModel.label || ''),
+        modelId: String(usedModel.id || ''),
+      });
     }
 
     return fail('مسیر مدیریتی پیدا نشد.', 404);

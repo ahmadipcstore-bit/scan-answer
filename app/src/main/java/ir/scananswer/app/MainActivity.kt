@@ -739,7 +739,8 @@ private fun ScanAnswerApp() {
                                 session = updated
                                 saveAuth(authToken, updated)
                             }
-                        }
+                        },
+                        onOcr = { uri -> runLocalOcr(uri) }
                     )
                 }
             }

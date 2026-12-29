@@ -1,7 +1,7 @@
 {
-  "versionCode": 26,
-  "versionName": "0.19.0",
-  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.19.0/ScanAnswer-v0.19.0-release.apk",
-  "sha256": "9030a1eb050c22ff2debb49b2edf180187df8c81e2b060ea264be679f24a8400",
-  "notes": "نسخهٔ ۰.۱۹.۰ — چهار تم جدید با ظاهر و چیدمان متفاوت (کلاسیک، شب نئون، مینیمال، سلطنتی) و تغییر خودکار و انیمیشنی تم توسط مدیر، زمان انتظار پاسخ قابل تنظیم با تایمر هماهنگ، پنل مدیریت تب‌بندی‌شده برای دسترسی سریع‌تر، و کارت پاسخ سبزرنگ و خواناتر."
+  "versionCode": 27,
+  "versionName": "0.20.0",
+  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.20.0/ScanAnswer-v0.20.0-release.apk",
+  "sha256": "c094f18646838b029cd7df37b88252eb03544fdd31195390cd5e2c984bb0d2a9",
+  "notes": "نسخهٔ ۰.۲۰.۰ — بخش «تست همزمانی» در پنل مدیریت: افزودن چند عکس با دوربین یا گالری و برش خودکار، ارسال هم‌زمان همهٔ عکس‌ها یا متن‌های OCR به مدل‌های فعال بدون محدودیت زمانی، و نمایش زمان پاسخ و جواب هر مورد کنار آن."
 }

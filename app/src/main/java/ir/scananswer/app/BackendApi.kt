@@ -4,6 +4,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -116,6 +117,12 @@ data class ModelTestResult(
     val retryAfterMs: Long = 0
 )
 
+data class ConcurrencyAskResult(
+    val answer: String,
+    val latencyMs: Long,
+    val modelLabel: String
+)
+
 class ApiException(message: String, val statusCode: Int = 0) : Exception(message)
 
 /**
@@ -175,6 +182,22 @@ object BackendApi {
                 .callTimeout(seconds + 6L, TimeUnit.SECONDS)
                 .build()
         }
+    }
+
+    // Admin concurrency test: truly parallel requests with no response
+    // timeout, so slow model answers are awaited to the end.
+    private val unlimitedClient: OkHttpClient by lazy {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 128
+            maxRequestsPerHost = 128
+        }
+        baseClient.newBuilder()
+            .dispatcher(dispatcher)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(120, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
     }
 
     suspend fun login(nationalCode: String, pin: String?): Pair<String, Session> {
@@ -501,6 +524,32 @@ object BackendApi {
         )
     }
 
+    suspend fun adminConcurrencyAsk(
+        token: String,
+        text: String = "",
+        imageBase64: String = "",
+        imageMime: String = "image/jpeg"
+    ): ConcurrencyAskResult {
+        val body = JSONObject()
+        if (imageBase64.isNotBlank()) {
+            body.put("imageBase64", imageBase64)
+            body.put("imageMime", imageMime)
+        } else {
+            body.put("text", text)
+        }
+        val data = requestNoTimeout(
+            "POST",
+            "/api/admin/concurrency/ask",
+            token = token,
+            body = body
+        )
+        return ConcurrencyAskResult(
+            answer = data.optString("answer"),
+            latencyMs = data.optLong("latencyMs", 0L),
+            modelLabel = data.optString("modelLabel")
+        )
+    }
+
     // ---- transport -------------------------------------------------------
 
     private suspend fun request(
@@ -550,25 +599,7 @@ object BackendApi {
                             return
                         }
                         try {
-                            val parsed = response.use { res ->
-                                val raw = res.body?.string().orEmpty()
-                                val data = try {
-                                    JSONObject(raw)
-                                } catch (_: Exception) {
-                                    null
-                                }
-                                if (!res.isSuccessful || data == null || !data.optBoolean("ok", false)) {
-                                    val serverMessage = data?.optString("error")?.takeIf { it.isNotBlank() }
-                                    val message = when {
-                                        serverMessage != null -> serverMessage
-                                        res.code == 522 || res.code == 524 || res.code == 504 ->
-                                            "سرویس پاسخ‌گویی در حال حاضر پاسخ نداد. لطفاً چند لحظه بعد دوباره تلاش کنید."
-                                        else -> "ارتباط با سرور ناموفق بود. لطفاً دوباره تلاش کنید."
-                                    }
-                                    throw ApiException(message, res.code)
-                                }
-                                data
-                            }
+                            val parsed = parseResponseOrThrow(response)
                             if (continuation.isActive) continuation.resume(parsed)
                         } catch (e: ApiException) {
                             if (continuation.isActive) continuation.resumeWithException(e)
@@ -582,6 +613,80 @@ object BackendApi {
             }
         }
         return result ?: throw ApiException(LOW_INTERNET_MESSAGE, 408)
+    }
+
+    private fun parseResponseOrThrow(response: Response): JSONObject {
+        return response.use { res ->
+            val raw = res.body?.string().orEmpty()
+            val data = try {
+                JSONObject(raw)
+            } catch (_: Exception) {
+                null
+            }
+            if (!res.isSuccessful || data == null || !data.optBoolean("ok", false)) {
+                val serverMessage = data?.optString("error")?.takeIf { it.isNotBlank() }
+                val message = when {
+                    serverMessage != null -> serverMessage
+                    res.code == 522 || res.code == 524 || res.code == 504 ->
+                        "سرویس پاسخ‌گویی در حال حاضر پاسخ نداد. لطفاً چند لحظه بعد دوباره تلاش کنید."
+                    else -> "ارتباط با سرور ناموفق بود. لطفاً دوباره تلاش کنید."
+                }
+                throw ApiException(message, res.code)
+            }
+            data
+        }
+    }
+
+    private suspend fun requestNoTimeout(
+        method: String,
+        path: String,
+        token: String? = null,
+        body: JSONObject? = null
+    ): JSONObject = suspendCancellableCoroutine { continuation ->
+        val builder = Request.Builder()
+            .url(BACKEND_BASE_URL + path)
+            .header("Accept", "application/json")
+        if (!token.isNullOrBlank()) {
+            builder.header("Authorization", "Bearer $token")
+        }
+        val requestBody: RequestBody? = when {
+            body != null -> body.toString().toRequestBody(jsonType)
+            method == "POST" || method == "PUT" -> ByteArray(0).toRequestBody(jsonType)
+            else -> null
+        }
+        builder.method(method, requestBody)
+        val call = unlimitedClient.newCall(builder.build())
+        continuation.invokeOnCancellation { runCatching { call.cancel() } }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (!continuation.isActive) return
+                val message = when {
+                    e is SocketTimeoutException ->
+                        "زمان اتصال به سرور به پایان رسید. لطفاً دوباره تلاش کنید."
+                    call.isCanceled() -> LOW_INTERNET_MESSAGE
+                    else ->
+                        "اتصال به سرور برقرار نشد. اینترنت خود را بررسی کنید و دوباره تلاش کنید."
+                }
+                continuation.resumeWithException(ApiException(message, if (call.isCanceled()) 408 else 0))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (!continuation.isActive) {
+                    response.close()
+                    return
+                }
+                try {
+                    val parsed = parseResponseOrThrow(response)
+                    if (continuation.isActive) continuation.resume(parsed)
+                } catch (e: ApiException) {
+                    if (continuation.isActive) continuation.resumeWithException(e)
+                } catch (e: Exception) {
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(ApiException("پاسخ نامعتبر از سرور دریافت شد.", 0))
+                    }
+                }
+            }
+        })
     }
 
     // ---- JSON helpers ----------------------------------------------------
