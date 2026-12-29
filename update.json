@@ -1,7 +1,7 @@
 {
-  "versionCode": 25,
-  "versionName": "0.18.0",
-  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.18.0/ScanAnswer-v0.18.0-release.apk",
-  "sha256": "ec29b793bb3a1623e9ea36970a4e63e368ccee15885b35144f774b6ff6ffa2b9",
-  "notes": "نسخهٔ ۰.۱۸.۰ — حالت جدید ارسال مستقیم تصویر سؤال (انتخاب مدیر از پنل)، حذف OCR در این حالت، ارسال بدون متن اضافه، و بهبود تشخیص خودکار محدودهٔ سؤال و گزینه‌ها روی عکس صفحهٔ گوشی با نرمال‌سازی رنگ و نشانگرهای دقیق‌تر."
+  "versionCode": 26,
+  "versionName": "0.19.0",
+  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.19.0/ScanAnswer-v0.19.0-release.apk",
+  "sha256": "9030a1eb050c22ff2debb49b2edf180187df8c81e2b060ea264be679f24a8400",
+  "notes": "نسخهٔ ۰.۱۹.۰ — چهار تم جدید با ظاهر و چیدمان متفاوت (کلاسیک، شب نئون، مینیمال، سلطنتی) و تغییر خودکار و انیمیشنی تم توسط مدیر، زمان انتظار پاسخ قابل تنظیم با تایمر هماهنگ، پنل مدیریت تب‌بندی‌شده برای دسترسی سریع‌تر، و کارت پاسخ سبزرنگ و خواناتر."
 }

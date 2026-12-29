@@ -17,17 +17,30 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-const val SERVER_TIMEOUT_SECONDS = 30
-const val SERVER_TIMEOUT_MS = SERVER_TIMEOUT_SECONDS * 1000L
+const val DEFAULT_TIMEOUT_SECONDS = 30
+const val MIN_TIMEOUT_SECONDS = 10
+const val MAX_TIMEOUT_SECONDS = 120
+const val SERVER_TIMEOUT_SECONDS = DEFAULT_TIMEOUT_SECONDS
 const val LOW_INTERNET_MESSAGE =
     "کیفیت اینترنت شما پایین است. لطفاً اتصال خود را بررسی کرده و دوباره تلاش کنید."
 
 const val ADMIN_NATIONAL_CODE = "6160069306"
 const val BACKEND_BASE_URL = "https://scan-answer-api.alikhan6076.workers.dev"
+
+fun sanitizeThemeId(value: String?): String = when (value?.trim()?.lowercase()) {
+    "midnight" -> "midnight"
+    "minimal" -> "minimal"
+    "royal" -> "royal"
+    else -> "classic"
+}
+
+fun sanitizeTimeoutSeconds(value: Int): Int =
+    value.coerceIn(MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS)
 
 data class Session(
     val nationalCode: String,
@@ -35,12 +48,16 @@ data class Session(
     val quotaTotal: Int,
     val quotaRemaining: Int,
     val isAdmin: Boolean = false,
-    val inputMode: String = "ocr"
+    val inputMode: String = "ocr",
+    val theme: String = "classic",
+    val timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
 )
 
 data class AdminSettings(
     val systemPrompt: String,
-    val inputMode: String = "ocr"
+    val inputMode: String = "ocr",
+    val theme: String = "classic",
+    val timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
 )
 
 data class AppUser(
@@ -141,14 +158,24 @@ object BackendApi {
 
     private val jsonType = "application/json; charset=utf-8".toMediaType()
 
-    private val client = OkHttpClient.Builder()
+    private val baseClient = OkHttpClient.Builder()
         .dns(workerDns)
-        .connectTimeout(7, TimeUnit.SECONDS)
-        .readTimeout(29, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
+
+    private val clientCache = ConcurrentHashMap<Int, OkHttpClient>()
+
+    private fun clientFor(timeoutSeconds: Int): OkHttpClient {
+        val seconds = sanitizeTimeoutSeconds(timeoutSeconds)
+        return clientCache.getOrPut(seconds) {
+            baseClient.newBuilder()
+                .readTimeout(seconds + 6L, TimeUnit.SECONDS)
+                .callTimeout(seconds + 6L, TimeUnit.SECONDS)
+                .build()
+        }
+    }
 
     suspend fun login(nationalCode: String, pin: String?): Pair<String, Session> {
         val body = JSONObject().put("nationalCode", nationalCode)
@@ -168,12 +195,17 @@ object BackendApi {
         return parseSession(data.getJSONObject("session"))
     }
 
-    suspend fun ask(token: String, text: String): AskResult {
+    suspend fun ask(
+        token: String,
+        text: String,
+        timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
+    ): AskResult {
         val data = request(
             "POST",
             "/api/ask",
             token = token,
-            body = JSONObject().put("text", text)
+            body = JSONObject().put("text", text),
+            timeoutSeconds = timeoutSeconds
         )
         return parseAskResult(data)
     }
@@ -181,7 +213,8 @@ object BackendApi {
     suspend fun askImage(
         token: String,
         imageBase64: String,
-        imageMime: String = "image/jpeg"
+        imageMime: String = "image/jpeg",
+        timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
     ): AskResult {
         val data = request(
             "POST",
@@ -189,7 +222,8 @@ object BackendApi {
             token = token,
             body = JSONObject()
                 .put("imageBase64", imageBase64)
-                .put("imageMime", imageMime)
+                .put("imageMime", imageMime),
+            timeoutSeconds = timeoutSeconds
         )
         return parseAskResult(data)
     }
@@ -263,7 +297,9 @@ object BackendApi {
         val data = request("GET", "/api/admin/settings", token = token)
         return AdminSettings(
             systemPrompt = data.optString("systemPrompt"),
-            inputMode = data.optString("inputMode", "ocr").takeIf { it == "vision" } ?: "ocr"
+            inputMode = data.optString("inputMode", "ocr").takeIf { it == "vision" } ?: "ocr",
+            theme = sanitizeThemeId(data.optString("theme", "classic")),
+            timeoutSeconds = sanitizeTimeoutSeconds(data.optInt("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS))
         )
     }
 
@@ -282,6 +318,27 @@ object BackendApi {
             "/api/admin/settings",
             token = token,
             body = JSONObject().put("inputMode", inputMode)
+        )
+    }
+
+    suspend fun adminSetTheme(token: String, theme: String) {
+        request(
+            "PUT",
+            "/api/admin/settings",
+            token = token,
+            body = JSONObject().put("theme", sanitizeThemeId(theme))
+        )
+    }
+
+    suspend fun adminSetTimeoutSeconds(token: String, timeoutSeconds: Int) {
+        request(
+            "PUT",
+            "/api/admin/settings",
+            token = token,
+            body = JSONObject().put(
+                "timeoutSeconds",
+                sanitizeTimeoutSeconds(timeoutSeconds)
+            )
         )
     }
 
@@ -358,6 +415,15 @@ object BackendApi {
             "/api/admin/models/${encode(id)}/move",
             token = token,
             body = JSONObject().put("up", up)
+        )
+    }
+
+    suspend fun adminMoveModelTo(token: String, id: String, position: String) {
+        request(
+            "POST",
+            "/api/admin/models/${encode(id)}/move",
+            token = token,
+            body = JSONObject().put("position", position)
         )
     }
 
@@ -441,7 +507,8 @@ object BackendApi {
         method: String,
         path: String,
         token: String? = null,
-        body: JSONObject? = null
+        body: JSONObject? = null,
+        timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
     ): JSONObject {
         val builder = Request.Builder()
             .url(BACKEND_BASE_URL + path)
@@ -457,11 +524,12 @@ object BackendApi {
         builder.method(method, requestBody)
         val request = builder.build()
 
-        // Every backend call is bounded by 30 seconds. Cancelling the OkHttp call
-        // on timeout (via coroutine cancellation) also stops the socket wait.
-        val result = withTimeoutOrNull(SERVER_TIMEOUT_MS) {
+        // Every backend call is bounded by the admin-configured wait time.
+        // Cancelling the OkHttp call on timeout also stops the socket wait.
+        val safeTimeout = sanitizeTimeoutSeconds(timeoutSeconds)
+        val result = withTimeoutOrNull((safeTimeout + 2L) * 1000L) {
             suspendCancellableCoroutine<JSONObject> { continuation ->
-                val call = client.newCall(request)
+                val call = clientFor(safeTimeout).newCall(request)
                 continuation.invokeOnCancellation { runCatching { call.cancel() } }
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: IOException) {
@@ -526,7 +594,9 @@ object BackendApi {
         quotaTotal = o.optInt("quotaTotal", 0),
         quotaRemaining = o.optInt("quotaRemaining", 0),
         isAdmin = o.optBoolean("isAdmin", false),
-        inputMode = o.optString("inputMode", "ocr").takeIf { it == "vision" } ?: "ocr"
+        inputMode = o.optString("inputMode", "ocr").takeIf { it == "vision" } ?: "ocr",
+        theme = sanitizeThemeId(o.optString("theme", "classic")),
+        timeoutSeconds = sanitizeTimeoutSeconds(o.optInt("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS))
     )
 
     private fun parseUser(o: JSONObject): AppUser {

@@ -67,3 +67,5 @@ CREATE TABLE IF NOT EXISTS answer_cache (
 );
 
 INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('input_mode', 'ocr', 0);
+INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('theme', 'classic', 0);
+INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('timeout_seconds', '30', 0);

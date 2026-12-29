@@ -3,6 +3,7 @@ package ir.scananswer.app
 import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,6 +41,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -60,7 +62,8 @@ private val AdminRed = Color(0xFFC62828)
 fun AdminPanelScreen(
     token: String,
     onAuthExpired: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onSettingsChanged: (themeId: String, inputMode: String, timeoutSeconds: Int) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -69,6 +72,9 @@ fun AdminPanelScreen(
     var systemPrompt by remember { mutableStateOf("") }
     var systemPromptDraft by remember { mutableStateOf("") }
     var inputMode by remember { mutableStateOf("ocr") }
+    var themeId by remember { mutableStateOf("classic") }
+    var timeoutSeconds by remember { mutableStateOf(DEFAULT_TIMEOUT_SECONDS) }
+    var activeTab by remember { mutableStateOf(0) }
     var loadedOnce by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var loadingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
@@ -141,8 +147,41 @@ fun AdminPanelScreen(
             inputMode = mode
             try {
                 BackendApi.adminSetInputMode(token, mode)
+                onSettingsChanged(themeId, mode, timeoutSeconds)
             } catch (e: Exception) {
                 inputMode = previous
+                throw e
+            }
+        }
+    }
+
+    fun changeTheme(newTheme: String) {
+        val target = sanitizeThemeId(newTheme)
+        if (busyAction || themeId == target) return
+        val previous = themeId
+        themeId = target
+        runAction {
+            try {
+                BackendApi.adminSetTheme(token, target)
+                onSettingsChanged(target, inputMode, timeoutSeconds)
+            } catch (e: Exception) {
+                themeId = previous
+                throw e
+            }
+        }
+    }
+
+    fun changeTimeout(newSeconds: Int) {
+        val target = sanitizeTimeoutSeconds(newSeconds)
+        if (busyAction || timeoutSeconds == target) return
+        val previous = timeoutSeconds
+        timeoutSeconds = target
+        runAction {
+            try {
+                BackendApi.adminSetTimeoutSeconds(token, target)
+                onSettingsChanged(themeId, inputMode, target)
+            } catch (e: Exception) {
+                timeoutSeconds = previous
                 throw e
             }
         }
@@ -222,6 +261,8 @@ fun AdminPanelScreen(
             systemPrompt = loadedSettings.systemPrompt
             systemPromptDraft = loadedSettings.systemPrompt
             inputMode = loadedSettings.inputMode
+            themeId = loadedSettings.theme
+            timeoutSeconds = loadedSettings.timeoutSeconds
             models = loadedModels
             selectedModelIds = selectedModelIds.filter { id -> loadedModels.any { it.id == id } }.toSet()
             loadedOnce = true
@@ -242,13 +283,11 @@ fun AdminPanelScreen(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(modifier = Modifier.fillMaxSize().background(AdminBg)) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(AdminBg)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 14.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -283,34 +322,6 @@ fun AdminPanelScreen(
             }
         }
 
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 6.dp),
-            shape = RoundedCornerShape(20.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White),
-            elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
-        ) {
-            Column(modifier = Modifier.padding(18.dp)) {
-                Text("حساب مدیر", fontWeight = FontWeight.ExtraBold, color = AdminInk, fontSize = 16.sp)
-                Spacer(Modifier.height(4.dp))
-                Text("کد ملی: $ADMIN_NATIONAL_CODE", color = AdminMuted)
-                Text("سهمیه: بی‌نهایت", color = AdminTeal, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "اطلاعات کاربران، سهمیه‌ها و تنظیمات مدل‌ها روی سرور نگهداری می‌شود.",
-                    color = AdminMuted,
-                    fontSize = 12.sp
-                )
-                TextButton(
-                    onClick = { showChangePin = true },
-                    enabled = !busyAction
-                ) {
-                    Text("تغییر رمز مدیر", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                }
-            }
-        }
-
         if (screenError != null) {
             Spacer(Modifier.height(12.dp))
             Card(
@@ -339,7 +350,7 @@ fun AdminPanelScreen(
             }
         }
 
-        if (!loadedOnce) {
+            if (!loadedOnce) {
             Spacer(Modifier.height(18.dp))
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -375,46 +386,29 @@ fun AdminPanelScreen(
                     }
                 }
             }
-        } else {
-            Spacer(Modifier.height(16.dp))
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        "حالت ارسال سؤال",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = AdminInk
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "این تنظیم برای همهٔ کاربران اعمال می‌شود. فقط یکی از دو حالت فعال است.",
-                        color = AdminMuted,
-                        fontSize = 12.sp
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    InputModeOption(
-                        title = "۱) اول OCR، بعد ارسال متن",
-                        description = "متن سؤال روی گوشی استخراج و قابل ویرایش می‌شود، سپس متن برای مدل ارسال می‌شود.",
-                        selected = inputMode == "ocr",
-                        enabled = !busyAction,
-                        onClick = { changeInputMode("ocr") }
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    InputModeOption(
-                        title = "۲) ارسال مستقیم تصویر",
-                        description = "بعد از برش، تصویر سؤال بدون OCR برای مدل هوش مصنوعی ارسال می‌شود. مدل انتخابی باید از ورودی تصویری پشتیبانی کند؛ در صورت خطا مدل بعدی امتحان می‌شود.",
-                        selected = inputMode == "vision",
-                        enabled = !busyAction,
-                        onClick = { changeInputMode("vision") }
-                    )
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AdminTabChip("کاربران", activeTab == 0) { activeTab = 0 }
+                    AdminTabChip("مدل‌ها", activeTab == 1) { activeTab = 1 }
+                    AdminTabChip("سؤال‌ها", activeTab == 2) { activeTab = 2 }
+                    AdminTabChip("تنظیمات", activeTab == 3) { activeTab = 3 }
                 }
-            }
-
+                Spacer(Modifier.height(4.dp))
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    when (activeTab) {
+                        0 -> Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(bottom = 16.dp)
+                        ) {
+                            Spacer(Modifier.height(4.dp))
             Spacer(Modifier.height(22.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -536,158 +530,15 @@ fun AdminPanelScreen(
                 }
             }
 
-            Spacer(Modifier.height(22.dp))
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        "سؤال‌های کاربران",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = AdminInk
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "جستجو در متن سؤال، پاسخ، نام یا کد ملی؛ آخرین ۵۰ مورد نمایش داده می‌شود.",
-                        color = AdminMuted,
-                        fontSize = 12.sp
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = questionQuery,
-                            onValueChange = { questionQuery = it },
-                            label = { Text("جستجو در سؤال‌ها") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(14.dp)
-                        )
-                        TextButton(
-                            onClick = { questionsReloadKey += 1 },
-                            enabled = !questionsLoading && !busyAction
-                        ) {
-                            Text("جستجو", fontWeight = FontWeight.Bold)
                         }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        TextButton(
-                            onClick = {
-                                val sb = StringBuilder("code,name,createdAt,question,answer,cached,model\n")
-                                for (q in adminQuestions) {
-                                    sb.append(csvCell(q.code)).append(',')
-                                        .append(csvCell(q.name)).append(',')
-                                        .append(csvCell(formatTimestamp(q.createdAt))).append(',')
-                                        .append(csvCell(q.question)).append(',')
-                                        .append(csvCell(q.answer)).append(',')
-                                        .append(if (q.cached) "بله" else "خیر").append(',')
-                                        .append(csvCell(q.modelLabel)).append('\n')
-                                }
-                                sharePlainText(context, "گزارش سؤال‌ها", sb.toString())
-                            },
-                            enabled = adminQuestions.isNotEmpty() && !busyAction
-                        ) {
-                            Text("خروجی CSV سؤال‌ها", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                    if (questionsLoading) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            CircularProgressIndicator(color = AdminTeal, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Text("در حال دریافت سؤال‌ها…", color = AdminMuted, fontSize = 13.sp)
-                        }
-                    } else if (adminQuestions.isEmpty()) {
-                        Text("سؤالی ثبت نشده است.", color = AdminMuted, fontSize = 13.sp)
-                    } else {
-                        for (q in adminQuestions) {
-                            Spacer(Modifier.height(8.dp))
-                            Text(
-                                "${if (q.name.isBlank()) "بدون نام" else q.name} (${q.code}) • ${formatTimestamp(q.createdAt)}",
-                                color = AdminMuted,
-                                fontSize = 11.sp
-                            )
-                            Text(
-                                "سؤال: ${q.question}",
-                                color = AdminInk,
-                                fontSize = 13.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                "پاسخ: ${q.answer}",
-                                color = AdminTeal,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-            }
 
-            Spacer(Modifier.height(22.dp))
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        "پرامپت مشترک همهٔ مدل‌ها",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = AdminInk
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "این پرامپت یک بار تنظیم می‌شود و برای همهٔ مدل‌های فعال استفاده می‌شود؛ نیازی به وارد کردن جداگانه برای هر مدل نیست.",
-                        color = AdminMuted,
-                        fontSize = 12.sp
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = systemPromptDraft,
-                        onValueChange = { systemPromptDraft = it },
-                        label = { Text("متن پرامپت سیستم") },
-                        minLines = 3,
-                        maxLines = 8,
-                        enabled = !busyAction,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        TextButton(
-                            onClick = {
-                                runAction {
-                                    BackendApi.adminSetSystemPrompt(token, systemPromptDraft.trim())
-                                    systemPrompt = systemPromptDraft.trim()
-                                }
-                            },
-                            enabled = !busyAction && systemPromptDraft.trim() != systemPrompt
+                        1 -> Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(bottom = 16.dp)
                         ) {
-                            Text("ذخیرهٔ پرامپت", fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-
+                            Spacer(Modifier.height(4.dp))
             Spacer(Modifier.height(22.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -969,6 +820,16 @@ fun AdminPanelScreen(
                                 TextButton(
                                     onClick = {
                                         runAction {
+                                            BackendApi.adminMoveModelTo(token, model.id, "first")
+                                        }
+                                    },
+                                    enabled = !busyAction && index > 0
+                                ) {
+                                    Text("اول", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        runAction {
                                             BackendApi.adminMoveModel(token, model.id, up = true)
                                         }
                                     },
@@ -986,6 +847,22 @@ fun AdminPanelScreen(
                                 ) {
                                     Text("پایین", fontSize = 12.sp)
                                 }
+                                TextButton(
+                                    onClick = {
+                                        runAction {
+                                            BackendApi.adminMoveModelTo(token, model.id, "last")
+                                        }
+                                    },
+                                    enabled = !busyAction && index < models.lastIndex
+                                ) {
+                                    Text("آخر", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 TextButton(
                                     onClick = { editingModel = model },
                                     enabled = !busyAction
@@ -1009,18 +886,395 @@ fun AdminPanelScreen(
                         fontSize = 13.sp
                     )
                 }
+            }                        }
+
+                        2 -> Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(bottom = 16.dp)
+                        ) {
+                            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(22.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        "سؤال‌های کاربران",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = AdminInk
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "جستجو در متن سؤال، پاسخ، نام یا کد ملی؛ آخرین ۵۰ مورد نمایش داده می‌شود.",
+                        color = AdminMuted,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = questionQuery,
+                            onValueChange = { questionQuery = it },
+                            label = { Text("جستجو در سؤال‌ها") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        TextButton(
+                            onClick = { questionsReloadKey += 1 },
+                            enabled = !questionsLoading && !busyAction
+                        ) {
+                            Text("جستجو", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = {
+                                val sb = StringBuilder("code,name,createdAt,question,answer,cached,model\n")
+                                for (q in adminQuestions) {
+                                    sb.append(csvCell(q.code)).append(',')
+                                        .append(csvCell(q.name)).append(',')
+                                        .append(csvCell(formatTimestamp(q.createdAt))).append(',')
+                                        .append(csvCell(q.question)).append(',')
+                                        .append(csvCell(q.answer)).append(',')
+                                        .append(if (q.cached) "بله" else "خیر").append(',')
+                                        .append(csvCell(q.modelLabel)).append('\n')
+                                }
+                                sharePlainText(context, "گزارش سؤال‌ها", sb.toString())
+                            },
+                            enabled = adminQuestions.isNotEmpty() && !busyAction
+                        ) {
+                            Text("خروجی CSV سؤال‌ها", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (questionsLoading) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(color = AdminTeal, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("در حال دریافت سؤال‌ها…", color = AdminMuted, fontSize = 13.sp)
+                        }
+                    } else if (adminQuestions.isEmpty()) {
+                        Text("سؤالی ثبت نشده است.", color = AdminMuted, fontSize = 13.sp)
+                    } else {
+                        for (q in adminQuestions) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "${if (q.name.isBlank()) "بدون نام" else q.name} (${q.code}) • ${formatTimestamp(q.createdAt)}",
+                                color = AdminMuted,
+                                fontSize = 11.sp
+                            )
+                            Text(
+                                "سؤال: ${q.question}",
+                                color = AdminInk,
+                                fontSize = 13.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "پاسخ: ${q.answer}",
+                                color = AdminTeal,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+                        }
+
+                        else -> Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(bottom = 16.dp)
+                        ) {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Text("حساب مدیر", fontWeight = FontWeight.ExtraBold, color = AdminInk, fontSize = 16.sp)
+                Spacer(Modifier.height(4.dp))
+                Text("کد ملی: $ADMIN_NATIONAL_CODE", color = AdminMuted)
+                Text("سهمیه: بی‌نهایت", color = AdminTeal, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "اطلاعات کاربران، سهمیه‌ها و تنظیمات مدل‌ها روی سرور نگهداری می‌شود.",
+                    color = AdminMuted,
+                    fontSize = 12.sp
+                )
+                TextButton(
+                    onClick = { showChangePin = true },
+                    enabled = !busyAction
+                ) {
+                    Text("تغییر رمز مدیر", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
             }
         }
 
-        Spacer(Modifier.height(30.dp))
-        OutlinedButton(
-            onClick = onBack,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp)
-        ) {
-            Text("بازگشت به صفحه سهمیه", color = AdminInk, fontWeight = FontWeight.Bold)
-        }
-            Spacer(Modifier.height(18.dp))
+
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 12.dp),
+                                shape = RoundedCornerShape(18.dp),
+                                colors = CardDefaults.cardColors(containerColor = Color.White),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                            ) {
+                                Column(modifier = Modifier.padding(16.dp)) {
+                                    Text(
+                                        "تم ظاهری برنامه",
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = AdminInk
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        "یک تم برای همهٔ کاربران انتخاب می‌شود؛ تغییر تم بدون تأیید کاربر و با انیمیشن روی دستگاه‌های باز اعمال می‌شود.",
+                                        color = AdminMuted,
+                                        fontSize = 12.sp
+                                    )
+                                    Spacer(Modifier.height(12.dp))
+                                    for (row in AllThemes.chunked(2)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            for (t in row) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    ThemePreviewCard(
+                                                        theme = t,
+                                                        selected = themeId == t.id,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .clickable(enabled = !busyAction) {
+                                                                changeTheme(t.id)
+                                                            }
+                                                    )
+                                                    Spacer(Modifier.height(4.dp))
+                                                    Text(
+                                                        t.description,
+                                                        color = AdminMuted,
+                                                        fontSize = 11.sp,
+                                                        lineHeight = 16.sp
+                                                    )
+                                                }
+                                            }
+                                            if (row.size == 1) Spacer(Modifier.weight(1f))
+                                        }
+                                        Spacer(Modifier.height(10.dp))
+                                    }
+                                    val currentTheme = AllThemes.firstOrNull { it.id == themeId } ?: ClassicTheme
+                                    Text(
+                                        "تم فعلی: ${currentTheme.displayName}",
+                                        color = AdminTeal,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp
+                                    )
+                                }
+                            }
+
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 12.dp),
+                                shape = RoundedCornerShape(18.dp),
+                                colors = CardDefaults.cardColors(containerColor = Color.White),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                            ) {
+                                Column(modifier = Modifier.padding(16.dp)) {
+                                    Text(
+                                        "زمان انتظار پاسخ",
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = AdminInk
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        "حداکثر زمان انتظار برای دریافت پاسخ (بین ۱۰ تا ۱۲۰ ثانیه). این مقدار برای همهٔ کاربران اعمال می‌شود و تایمر انتظار با آن هماهنگ است.",
+                                        color = AdminMuted,
+                                        fontSize = 12.sp
+                                    )
+                                    Spacer(Modifier.height(12.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = { changeTimeout(timeoutSeconds - 5) },
+                                            enabled = !busyAction && timeoutSeconds > MIN_TIMEOUT_SECONDS,
+                                            shape = RoundedCornerShape(12.dp)
+                                        ) {
+                                            Text("− ۵", fontWeight = FontWeight.Bold)
+                                        }
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Text(
+                                                "$timeoutSeconds",
+                                                fontSize = 34.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = AdminTeal
+                                            )
+                                            Text("ثانیه", color = AdminMuted, fontSize = 12.sp)
+                                        }
+                                        OutlinedButton(
+                                            onClick = { changeTimeout(timeoutSeconds + 5) },
+                                            enabled = !busyAction && timeoutSeconds < MAX_TIMEOUT_SECONDS,
+                                            shape = RoundedCornerShape(12.dp)
+                                        ) {
+                                            Text("+ ۵", fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        for (preset in listOf(20, 30, 45, 60, 90)) {
+                                            val selected = timeoutSeconds == preset
+                                            TextButton(
+                                                onClick = { changeTimeout(preset) },
+                                                enabled = !busyAction && !selected,
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Text(
+                                                    "$preset",
+                                                    color = if (selected) AdminTeal else AdminInk,
+                                                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Normal,
+                                                    fontSize = 13.sp
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+
+            Spacer(Modifier.height(16.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        "حالت ارسال سؤال",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = AdminInk
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "این تنظیم برای همهٔ کاربران اعمال می‌شود. فقط یکی از دو حالت فعال است.",
+                        color = AdminMuted,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    InputModeOption(
+                        title = "۱) اول OCR، بعد ارسال متن",
+                        description = "متن سؤال روی گوشی استخراج و قابل ویرایش می‌شود، سپس متن برای مدل ارسال می‌شود.",
+                        selected = inputMode == "ocr",
+                        enabled = !busyAction,
+                        onClick = { changeInputMode("ocr") }
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    InputModeOption(
+                        title = "۲) ارسال مستقیم تصویر",
+                        description = "بعد از برش، تصویر سؤال بدون OCR برای مدل هوش مصنوعی ارسال می‌شود. مدل انتخابی باید از ورودی تصویری پشتیبانی کند؛ در صورت خطا مدل بعدی امتحان می‌شود.",
+                        selected = inputMode == "vision",
+                        enabled = !busyAction,
+                        onClick = { changeInputMode("vision") }
+                    )
+                }
+            }
+
+
+            Spacer(Modifier.height(22.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        "پرامپت مشترک همهٔ مدل‌ها",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = AdminInk
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "این پرامپت یک بار تنظیم می‌شود و برای همهٔ مدل‌های فعال استفاده می‌شود؛ نیازی به وارد کردن جداگانه برای هر مدل نیست.",
+                        color = AdminMuted,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = systemPromptDraft,
+                        onValueChange = { systemPromptDraft = it },
+                        label = { Text("متن پرامپت سیستم") },
+                        minLines = 3,
+                        maxLines = 8,
+                        enabled = !busyAction,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = {
+                                runAction {
+                                    BackendApi.adminSetSystemPrompt(token, systemPromptDraft.trim())
+                                    systemPrompt = systemPromptDraft.trim()
+                                }
+                            },
+                            enabled = !busyAction && systemPromptDraft.trim() != systemPrompt
+                        ) {
+                            Text("ذخیرهٔ پرامپت", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+
+                            Spacer(Modifier.height(18.dp))
+                            OutlinedButton(
+                                onClick = onBack,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(16.dp)
+                            ) {
+                                Text("بازگشت به صفحه سهمیه", color = AdminInk, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         ServerBusyOverlay(
@@ -2084,4 +2338,19 @@ private fun ConfirmDeleteDialog(
             TextButton(onClick = onDismiss, enabled = !saving) { Text("انصراف") }
         }
     )
+}
+
+@Composable
+private fun AdminTabChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val bg = if (selected) AdminTeal else Color.White
+    val fg = if (selected) Color.White else AdminInk
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(99.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 9.dp)
+    ) {
+        Text(label, color = fg, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+    }
 }

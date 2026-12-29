@@ -19,6 +19,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -32,6 +34,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +48,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,10 +60,12 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -86,11 +92,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -109,6 +117,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -130,19 +139,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme(
-                colorScheme = lightColorScheme(
-                    primary = Teal,
-                    secondary = Blue,
-                    background = Color(0xFFF4FAFA),
-                    surface = Color.White,
-                    onSurface = Ink
-                )
-            ) {
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                    Surface(modifier = Modifier.fillMaxSize()) {
-                        ScanAnswerApp()
-                    }
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    ScanAnswerApp()
                 }
             }
         }
@@ -167,6 +166,8 @@ private fun sessionToJson(session: Session): String = JSONObject()
     .put("quotaRemaining", session.quotaRemaining)
     .put("isAdmin", session.isAdmin)
     .put("inputMode", session.inputMode)
+    .put("theme", session.theme)
+    .put("timeoutSeconds", session.timeoutSeconds)
     .toString()
 
 private fun sessionFromJson(raw: String?): Session? {
@@ -180,7 +181,11 @@ private fun sessionFromJson(raw: String?): Session? {
             quotaTotal = o.optInt("quotaTotal", 0),
             quotaRemaining = o.optInt("quotaRemaining", 0),
             isAdmin = o.optBoolean("isAdmin", false),
-            inputMode = o.optString("inputMode", "ocr").takeIf { it == "vision" } ?: "ocr"
+            inputMode = o.optString("inputMode", "ocr").takeIf { it == "vision" } ?: "ocr",
+            theme = sanitizeThemeId(o.optString("theme", "classic")),
+            timeoutSeconds = sanitizeTimeoutSeconds(
+                o.optInt("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS)
+            )
         )
     } catch (_: Exception) {
         null
@@ -215,6 +220,10 @@ private fun ScanAnswerApp() {
     var updateRetry by remember { mutableStateOf(0) }
     var installOnResume by remember { mutableStateOf(false) }
     var canInstallNow by remember { mutableStateOf(UpdateManager.canInstallPackages(context)) }
+    var cachedThemeId by remember {
+        mutableStateOf(sanitizeThemeId(prefs.getString("theme_cache", "classic")))
+    }
+    var resumeTick by remember { mutableStateOf(0) }
     val updateLifecycleOwner = LocalLifecycleOwner.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
@@ -257,6 +266,7 @@ private fun ScanAnswerApp() {
     DisposableEffect(updateLifecycleOwner, updateState) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                resumeTick += 1
                 val canInstall = UpdateManager.canInstallPackages(context)
                 canInstallNow = canInstall
                 val state = updateState
@@ -271,31 +281,32 @@ private fun ScanAnswerApp() {
     }
 
     if (updateState !is UpdateState.UpToDate) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(PageBackground)
-                .safeDrawingPadding()
-        ) {
-            UpdateScreen(
-                state = updateState,
-                canInstall = canInstallNow,
-                onRetry = { updateRetry++ },
-                onInstall = {
-                    val state = updateState
-                    if (state is UpdateState.ReadyToInstall) {
-                        installOnResume = false
-                        launchUpdateInstaller(state.file)
+        ThemedAppRoot(themeId = cachedThemeId) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .safeDrawingPadding()
+            ) {
+                UpdateScreen(
+                    state = updateState,
+                    canInstall = canInstallNow,
+                    onRetry = { updateRetry++ },
+                    onInstall = {
+                        val state = updateState
+                        if (state is UpdateState.ReadyToInstall) {
+                            installOnResume = false
+                            launchUpdateInstaller(state.file)
+                        }
+                    },
+                    onPermission = {
+                        val state = updateState
+                        if (state is UpdateState.ReadyToInstall) {
+                            installOnResume = true
+                        }
+                        UpdateManager.openInstallPermissionSettings(context)
                     }
-                },
-                onPermission = {
-                    val state = updateState
-                    if (state is UpdateState.ReadyToInstall) {
-                        installOnResume = true
-                    }
-                    UpdateManager.openInstallPermissionSettings(context)
-                }
-            )
+                )
+            }
         }
         return
     }
@@ -340,6 +351,45 @@ private fun ScanAnswerApp() {
         screen = Screen.Login
     }
 
+    suspend fun refreshFromServer(token: String) {
+        try {
+            val fresh = BackendApi.me(token)
+            if (authToken == token) {
+                setAuth(token, fresh)
+            }
+        } catch (e: ApiException) {
+            if (e.statusCode == 401 && authToken == token) {
+                endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
+            }
+        } catch (_: Exception) {
+            // Keep the cached session when the device is temporarily offline.
+        }
+    }
+
+    // Keep the locally cached theme in sync (used on the login/update screens).
+    LaunchedEffect(session?.theme) {
+        val fresh = session?.theme ?: return@LaunchedEffect
+        if (fresh != cachedThemeId) {
+            cachedThemeId = fresh
+            prefs.edit().putString("theme_cache", fresh).apply()
+        }
+    }
+
+    // Validate the session on app resume and periodically while logged in so
+    // admin-side changes (theme, input mode, timeout, quota) apply live.
+    LaunchedEffect(authToken, resumeTick) {
+        val token = authToken ?: return@LaunchedEffect
+        refreshFromServer(token)
+    }
+    LaunchedEffect(authToken) {
+        val token = authToken ?: return@LaunchedEffect
+        while (true) {
+            delay(7000)
+            if (authToken != token) break
+            refreshFromServer(token)
+        }
+    }
+
     suspend fun runLocalOcr(uri: Uri): BinaOcr.OcrResult {
         if (!BinaOcr.modelsReady(context)) {
             BinaOcr.ensureModels(context) { percent ->
@@ -381,21 +431,25 @@ private fun ScanAnswerApp() {
 
     fun attemptAsk(token: String, text: String, imageUri: Uri? = null) {
         scope.launch {
-            sending = true
-            busyInfo = BusyInfo(
-                if (imageUri != null) "در حال ارسال تصویر سؤال و دریافت پاسخ از سرور…"
-                else "در حال ارسال سؤال و دریافت پاسخ از سرور…"
+            val waitSeconds = sanitizeTimeoutSeconds(
+                session?.timeoutSeconds ?: DEFAULT_TIMEOUT_SECONDS
             )
+            sending = true
             timeoutPrompt = null
             errorText = null
+            busyInfo = BusyInfo(
+                message = if (imageUri != null) "در حال ارسال تصویر سؤال و دریافت پاسخ از سرور…"
+                else "در حال ارسال سؤال و دریافت پاسخ از سرور…",
+                timeoutSeconds = waitSeconds
+            )
             try {
                 val result = if (imageUri != null) {
                     val base64 = withContext(Dispatchers.IO) {
                         encodeImageBase64ForUpload(context, imageUri)
                     }
-                    BackendApi.askImage(token, base64)
+                    BackendApi.askImage(token, base64, timeoutSeconds = waitSeconds)
                 } else {
-                    BackendApi.ask(token, text)
+                    BackendApi.ask(token, text, timeoutSeconds = waitSeconds)
                 }
                 if (authToken == token) {
                     answer = result.answer
@@ -412,7 +466,7 @@ private fun ScanAnswerApp() {
                             endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
                         }
                     }
-                    e.statusCode == 408 -> {
+                    e.statusCode == 408 || e.statusCode == 504 -> {
                         errorText = LOW_INTERNET_MESSAGE
                         timeoutPrompt = TimeoutPrompt(
                             retry = {
@@ -439,20 +493,6 @@ private fun ScanAnswerApp() {
             } finally {
                 sending = false
                 busyInfo = null
-            }
-        }
-    }
-
-    // Refresh quota / validate the saved session whenever the user reaches Home.
-    LaunchedEffect(screen) {
-        if (screen != Screen.Home) return@LaunchedEffect
-        val token = authToken ?: return@LaunchedEffect
-        try {
-            val fresh = BackendApi.me(token)
-            if (authToken == token) setAuth(token, fresh)
-        } catch (e: ApiException) {
-            if (e.statusCode == 401 && authToken == token) {
-                endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
             }
         }
     }
@@ -508,10 +548,10 @@ private fun ScanAnswerApp() {
         }
     }
 
+    ThemedAppRoot(themeId = session?.theme ?: cachedThemeId) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(PageBackground)
             .safeDrawingPadding()
     ) {
         when (screen) {
@@ -688,6 +728,17 @@ private fun ScanAnswerApp() {
                         onBack = {
                             errorText = null
                             screen = Screen.Home
+                        },
+                        onSettingsChanged = { themeId, mode, waitSeconds ->
+                            session?.let { existing ->
+                                val updated = existing.copy(
+                                    theme = sanitizeThemeId(themeId),
+                                    inputMode = mode,
+                                    timeoutSeconds = sanitizeTimeoutSeconds(waitSeconds)
+                                )
+                                session = updated
+                                saveAuth(authToken, updated)
+                            }
                         }
                     )
                 }
@@ -702,6 +753,7 @@ private fun ScanAnswerApp() {
             )
         }
     }
+    }
 }
 
 @Composable
@@ -709,105 +761,246 @@ private fun LoginScreen(
     errorText: String?,
     onLogin: (nationalCode: String, pin: String?) -> Unit
 ) {
+    val theme = LocalAppTheme.current
     var nationalCode by remember { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
     val isAdminCode = nationalCode == ADMIN_NATIONAL_CODE
+    val style = theme.style
+    val form: @Composable () -> Unit = {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                "ورود",
+                fontSize = if (style == AppDesign.Royal) 26.sp else if (style == AppDesign.Minimal) 30.sp else 24.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = if (style == AppDesign.Royal) theme.accent else theme.ink,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(14.dp))
+            Text(
+                "کد ملی",
+                color = theme.muted,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
+            ThemedTextField(
+                theme = theme,
+                value = nationalCode,
+                onValueChange = { value ->
+                    nationalCode = value.filter { it.isDigit() }.take(10)
+                },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                placeholder = { Text("کد ملی ۱۰ رقمی", color = theme.muted) },
+                leadingIcon = {
+                    Icon(Icons.Filled.Person, contentDescription = null, tint = theme.muted)
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+            )
+
+            if (isAdminCode) {
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    "رمز مدیر",
+                    color = theme.muted,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                ThemedTextField(
+                    theme = theme,
+                    value = pin,
+                    onValueChange = { value ->
+                        pin = value.filter { it.isDigit() }.take(16)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text("رمز مدیر را وارد کنید", color = theme.muted) },
+                    leadingIcon = {
+                        Icon(Icons.Filled.Lock, contentDescription = null, tint = theme.muted)
+                    },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
+                )
+            }
+
+            if (errorText != null) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    errorText,
+                    color = theme.danger,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Spacer(Modifier.height(22.dp))
+            ThemedPrimaryButton(
+                theme = theme,
+                text = "بررسی و ورود",
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                onLogin(nationalCode, if (isAdminCode) pin else null)
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 28.dp, vertical = 36.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .padding(
+                horizontal = if (style == AppDesign.Minimal) 22.dp else 26.dp,
+                vertical = if (style == AppDesign.Minimal) 34.dp else 32.dp
+            ),
+        horizontalAlignment = if (style == AppDesign.Minimal) Alignment.Start else Alignment.CenterHorizontally
     ) {
-        Image(
-            painter = painterResource(R.drawable.logo),
-            contentDescription = null,
-            modifier = Modifier.size(132.dp)
-        )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            stringResource(R.string.app_name),
-            fontSize = 36.sp,
-            fontWeight = FontWeight.ExtraBold,
-            color = Ink
-        )
-        Spacer(Modifier.height(34.dp))
-        Text(
-            "ورود",
-            fontSize = 28.sp,
-            fontWeight = FontWeight.Bold,
-            color = Ink,
-            modifier = Modifier.fillMaxWidth()
-        )
-        Spacer(Modifier.height(18.dp))
-        Text(
-            "کد ملی",
-            color = Muted,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.fillMaxWidth()
-        )
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = nationalCode,
-            onValueChange = { value ->
-                nationalCode = value.filter { it.isDigit() }.take(10)
-            },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            placeholder = { Text("کد ملی ۱۰ رقمی") },
-            leadingIcon = {
-                Icon(Icons.Filled.Person, contentDescription = null, tint = Muted)
-            },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            shape = RoundedCornerShape(16.dp)
-        )
+        when (style) {
+            AppDesign.Classic -> {
+                Image(
+                    painter = painterResource(R.drawable.logo),
+                    contentDescription = null,
+                    modifier = Modifier.size(theme.logoSize)
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    stringResource(R.string.app_name),
+                    fontSize = 36.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = theme.ink
+                )
+                Spacer(Modifier.height(28.dp))
+                ThemedCard(theme = theme, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(22.dp)) { form() }
+                }
+            }
 
-        if (isAdminCode) {
-            Spacer(Modifier.height(18.dp))
-            Text(
-                "رمز مدیر",
-                color = Muted,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = pin,
-                onValueChange = { value ->
-                    pin = value.filter { it.isDigit() }.take(16)
-                },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                placeholder = { Text("رمز مدیر را وارد کنید") },
-                leadingIcon = {
-                    Icon(Icons.Filled.Lock, contentDescription = null, tint = Muted)
-                },
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                shape = RoundedCornerShape(16.dp)
-            )
+            AppDesign.Midnight -> {
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(66.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Brush.linearGradient(theme.buttonGradient)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            painter = painterResource(R.drawable.logo),
+                            contentDescription = null,
+                            modifier = Modifier.size(54.dp)
+                        )
+                    }
+                    Column {
+                        Text(
+                            stringResource(R.string.app_name),
+                            fontSize = 31.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = theme.ink
+                        )
+                        Text(
+                            "ورود سریع و امن",
+                            color = theme.primary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                Spacer(Modifier.height(26.dp))
+                ThemedCard(
+                    theme = theme,
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = theme.card.copy(alpha = 0.92f)
+                ) {
+                    Column(modifier = Modifier.padding(20.dp)) { form() }
+                }
+            }
+
+            AppDesign.Minimal -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Image(
+                        painter = painterResource(R.drawable.logo),
+                        contentDescription = null,
+                        modifier = Modifier.size(46.dp)
+                    )
+                    Text(
+                        stringResource(R.string.app_name),
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = theme.ink
+                    )
+                }
+                Spacer(Modifier.height(30.dp))
+                Text(
+                    "ساده، سریع، دقیق.",
+                    fontSize = 34.sp,
+                    lineHeight = 44.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = theme.ink
+                )
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(theme.cardBorder)
+                )
+                Spacer(Modifier.height(22.dp))
+                form()
+            }
+
+            AppDesign.Royal -> {
+                Spacer(Modifier.height(8.dp))
+                Text("✦", color = theme.primary, fontSize = 20.sp)
+                Spacer(Modifier.height(6.dp))
+                Box(
+                    modifier = Modifier
+                        .size(theme.logoSize + 20.dp)
+                        .clip(CircleShape)
+                        .border(1.5.dp, theme.primary.copy(alpha = 0.75f), CircleShape)
+                        .padding(8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Image(
+                        painter = painterResource(R.drawable.logo),
+                        contentDescription = null,
+                        modifier = Modifier.size(theme.logoSize)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    stringResource(R.string.app_name),
+                    fontSize = 38.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = theme.accent
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(Modifier.width(54.dp).height(1.dp).background(theme.primary.copy(alpha = 0.7f)))
+                    Text("✦", color = theme.primary, fontSize = 13.sp)
+                    Box(Modifier.width(54.dp).height(1.dp).background(theme.primary.copy(alpha = 0.7f)))
+                }
+                Spacer(Modifier.height(20.dp))
+                ThemedCard(theme = theme, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(20.dp)) { form() }
+                }
+            }
         }
 
-        if (errorText != null) {
-            Spacer(Modifier.height(12.dp))
-            Text(
-                errorText,
-                color = Color(0xFFC62828),
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
-
-        Spacer(Modifier.height(22.dp))
-        GradientButton(text = "بررسی و ورود") {
-            onLogin(nationalCode, if (isAdminCode) pin else null)
-        }
-
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(24.dp))
         Text(
             "نسخه ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-            color = Muted,
+            color = theme.muted,
             fontSize = 13.sp
         )
     }
@@ -822,13 +1015,13 @@ private fun HomeScreen(
     onAdmin: () -> Unit,
     onLogout: () -> Unit
 ) {
+    val theme = LocalAppTheme.current
     val hasQuota = session.isAdmin || session.quotaRemaining > 0
     val progress = when {
         session.isAdmin -> 1f
         session.quotaTotal <= 0 -> 0f
         else -> session.quotaRemaining.toFloat() / session.quotaTotal.toFloat()
     }
-
     val hasCustomName = !session.isAdmin && session.name.isNotBlank()
     val homeTitle = when {
         session.isAdmin -> "حساب مدیر"
@@ -840,173 +1033,676 @@ private fun HomeScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 28.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                homeTitle,
-                fontSize = if (hasCustomName) 25.sp else 30.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = Ink,
-                maxLines = 2,
-                lineHeight = 34.sp,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 8.dp)
+            .padding(
+                horizontal = if (theme.style == AppDesign.Classic) 24.dp else 20.dp,
+                vertical = if (theme.style == AppDesign.Minimal) 26.dp else 24.dp
             )
-            TextButton(onClick = onLogout) { Text("خروج") }
-        }
-        Spacer(Modifier.height(22.dp))
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(28.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White),
-            elevation = CardDefaults.cardElevation(defaultElevation = 5.dp)
-        ) {
-            Column(modifier = Modifier.padding(24.dp)) {
-                Text("سهمیه باقی‌مانده", color = Muted, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text(
-                        if (session.isAdmin) "بی‌نهایت" else session.quotaRemaining.toString(),
-                        fontSize = if (session.isAdmin) 44.sp else 64.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = Teal
-                    )
-                    Spacer(Modifier.size(12.dp))
-                    Text(
-                        if (session.isAdmin) "دسترسی نامحدود" else "از ${session.quotaTotal} سؤال",
-                        color = Muted,
-                        fontSize = 18.sp,
-                        modifier = Modifier.padding(bottom = 14.dp)
-                    )
-                }
-                Spacer(Modifier.height(14.dp))
-                LinearProgressIndicator(
-                    progress = { progress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(10.dp)
-                        .clip(RoundedCornerShape(99.dp)),
-                    color = Teal,
-                    trackColor = Color(0xFFE3EEF2)
-                )
-            }
-        }
-
-        if (session.isAdmin) {
-            Spacer(Modifier.height(16.dp))
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onAdmin() },
-                shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Filled.Person,
-                            contentDescription = null,
-                            tint = Teal
-                        )
-                        Spacer(Modifier.size(12.dp))
-                        Column {
-                            Text(
-                                "پنل مدیریت",
-                                fontWeight = FontWeight.ExtraBold,
-                                color = Ink,
-                                fontSize = 18.sp
-                            )
-                            Text(
-                                "کاربران، سهمیه و مدل‌های پاسخ‌گویی",
-                                color = Muted,
-                                fontSize = 13.sp
-                            )
-                        }
-                    }
-                    Text("ورود", color = Teal, fontWeight = FontWeight.Bold)
-                }
-            }
-        }
-
-        if (errorText != null) {
-            Spacer(Modifier.height(16.dp))
-            Text(errorText, color = Color(0xFFC62828), fontWeight = FontWeight.SemiBold)
-        }
-
-        Spacer(Modifier.height(28.dp))
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(28.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White),
-            elevation = CardDefaults.cardElevation(defaultElevation = 5.dp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 34.dp, horizontal = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(148.dp)
-                        .alpha(if (hasQuota) 1f else 0.35f)
-                        .clip(CircleShape)
-                        .background(PrimaryGradient)
-                        .clickable(enabled = hasQuota) { onScan() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.CameraAlt,
-                        contentDescription = "اسکن سند",
-                        tint = Color.White,
-                        modifier = Modifier.size(62.dp)
-                    )
-                }
-                Spacer(Modifier.height(20.dp))
-                Text(
-                    if (hasQuota) "اسکن سند" else "سهمیه شما تمام شده است",
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = Ink,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    if (hasQuota) {
-                        "اول از سؤال عکس بگیرید، بعد کادر برش را فقط دور سؤال و گزینه‌ها بکشید."
-                    } else {
-                        "برای ادامه استفاده، سهمیه جدید لازم است."
-                    },
-                    color = Muted,
-                    textAlign = TextAlign.Center
-                )
-            }
-        }
-
-        Spacer(Modifier.height(16.dp))
-        OutlinedButton(
-            onClick = onHistory,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp),
-            shape = RoundedCornerShape(16.dp)
-        ) {
-            Text("تاریخچهٔ سؤال‌ها", color = Ink, fontWeight = FontWeight.Bold)
+    ) {
+        when (theme.style) {
+            AppDesign.Classic -> ClassicHome(
+                theme, session, homeTitle, hasCustomName, hasQuota, progress, errorText,
+                onScan, onHistory, onAdmin, onLogout
+            )
+            AppDesign.Midnight -> MidnightHome(
+                theme, session, homeTitle, hasCustomName, hasQuota, progress, errorText,
+                onScan, onHistory, onAdmin, onLogout
+            )
+            AppDesign.Minimal -> MinimalHome(
+                theme, session, homeTitle, hasCustomName, hasQuota, progress, errorText,
+                onScan, onHistory, onAdmin, onLogout
+            )
+            AppDesign.Royal -> RoyalHome(
+                theme, session, homeTitle, hasCustomName, hasQuota, progress, errorText,
+                onScan, onHistory, onAdmin, onLogout
+            )
         }
     }
+}
+
+@Composable
+private fun ClassicHome(
+    theme: AppThemeSpec,
+    session: Session,
+    homeTitle: String,
+    hasCustomName: Boolean,
+    hasQuota: Boolean,
+    progress: Float,
+    errorText: String?,
+    onScan: () -> Unit,
+    onHistory: () -> Unit,
+    onAdmin: () -> Unit,
+    onLogout: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            homeTitle,
+            fontSize = if (hasCustomName) 25.sp else 30.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = theme.ink,
+            maxLines = 2,
+            lineHeight = 34.sp,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp)
+        )
+        TextButton(onClick = onLogout) { Text("خروج", color = theme.primary) }
+    }
+    Spacer(Modifier.height(22.dp))
+
+    ThemedCard(theme = theme, modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(24.dp)) {
+            Text("سهمیه باقی‌مانده", color = theme.muted, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(
+                    if (session.isAdmin) "بی‌نهایت" else session.quotaRemaining.toString(),
+                    fontSize = if (session.isAdmin) 44.sp else 64.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = theme.primary
+                )
+                Spacer(Modifier.size(12.dp))
+                Text(
+                    if (session.isAdmin) "دسترسی نامحدود" else "از ${session.quotaTotal} سؤال",
+                    color = theme.muted,
+                    fontSize = 18.sp,
+                    modifier = Modifier.padding(bottom = 14.dp)
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(10.dp)
+                    .clip(RoundedCornerShape(99.dp)),
+                color = theme.primary,
+                trackColor = theme.cardAlt
+            )
+        }
+    }
+
+    if (session.isAdmin) {
+        Spacer(Modifier.height(16.dp))
+        ThemedCard(
+            theme = theme,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onAdmin() }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.Person, contentDescription = null, tint = theme.primary)
+                    Spacer(Modifier.size(12.dp))
+                    Column {
+                        Text(
+                            "پنل مدیریت",
+                            fontWeight = FontWeight.ExtraBold,
+                            color = theme.ink,
+                            fontSize = 18.sp
+                        )
+                        Text(
+                            "کاربران، سهمیه و تنظیمات سامانه",
+                            color = theme.muted,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+                Text("ورود", color = theme.primary, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+
+    if (errorText != null) {
+        Spacer(Modifier.height(16.dp))
+        Text(errorText, color = theme.danger, fontWeight = FontWeight.SemiBold)
+    }
+
+    Spacer(Modifier.height(28.dp))
+    ThemedCard(theme = theme, modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 34.dp, horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(148.dp)
+                    .alpha(if (hasQuota) 1f else 0.35f)
+                    .clip(CircleShape)
+                    .background(Brush.horizontalGradient(theme.buttonGradient))
+                    .clickable(enabled = hasQuota) { onScan() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.CameraAlt,
+                    contentDescription = "اسکن سند",
+                    tint = theme.buttonTextColor,
+                    modifier = Modifier.size(62.dp)
+                )
+            }
+            Spacer(Modifier.height(20.dp))
+            Text(
+                if (hasQuota) "اسکن سند" else "سهمیه شما تمام شده است",
+                fontSize = 26.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = theme.ink,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (hasQuota) {
+                    "اول از سؤال عکس بگیرید، بعد کادر برش را فقط دور سؤال و گزینه‌ها بکشید."
+                } else {
+                    "برای ادامه استفاده، سهمیه جدید لازم است."
+                },
+                color = theme.muted,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+
+    Spacer(Modifier.height(16.dp))
+    ThemedOutlinedButton(
+        theme = theme,
+        text = "تاریخچهٔ سؤال‌ها",
+        modifier = Modifier.fillMaxWidth()
+    ) { onHistory() }
+}
+
+@Composable
+private fun MidnightHome(
+    theme: AppThemeSpec,
+    session: Session,
+    homeTitle: String,
+    hasCustomName: Boolean,
+    hasQuota: Boolean,
+    progress: Float,
+    errorText: String?,
+    onScan: () -> Unit,
+    onHistory: () -> Unit,
+    onAdmin: () -> Unit,
+    onLogout: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(46.dp)
+                .clip(RoundedCornerShape(15.dp))
+                .border(1.5.dp, theme.primary, RoundedCornerShape(15.dp))
+                .background(theme.cardAlt),
+            contentAlignment = Alignment.Center
+        ) {
+            Image(
+                painter = painterResource(R.drawable.logo),
+                contentDescription = null,
+                modifier = Modifier.size(38.dp)
+            )
+        }
+        Text(
+            homeTitle,
+            fontSize = if (hasCustomName) 23.sp else 27.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = theme.ink,
+            maxLines = 2,
+            lineHeight = 31.sp,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = onLogout) { Text("خروج", color = theme.primary) }
+    }
+    Spacer(Modifier.height(18.dp))
+
+    ThemedCard(
+        theme = theme,
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = theme.card.copy(alpha = 0.86f)
+    ) {
+        Column(modifier = Modifier.padding(20.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("سهمیه باقی‌مانده", color = theme.muted, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (session.isAdmin) "نامحدود" else "از ${session.quotaTotal}",
+                    color = theme.primary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (session.isAdmin) "∞" else session.quotaRemaining.toString(),
+                fontSize = 58.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = theme.primary
+            )
+            Spacer(Modifier.height(10.dp))
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(99.dp)),
+                color = theme.primary,
+                trackColor = theme.cardAlt
+            )
+        }
+    }
+
+    if (session.isAdmin) {
+        Spacer(Modifier.height(12.dp))
+        ThemedCard(
+            theme = theme,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onAdmin() }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.Settings, contentDescription = null, tint = theme.primary)
+                    Spacer(Modifier.size(10.dp))
+                    Column {
+                        Text("پنل مدیریت", fontWeight = FontWeight.ExtraBold, color = theme.ink, fontSize = 17.sp)
+                        Text("کاربران، سهمیه و تنظیمات سامانه", color = theme.muted, fontSize = 12.sp)
+                    }
+                }
+                Text("ورود", color = theme.primary, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+
+    if (errorText != null) {
+        Spacer(Modifier.height(14.dp))
+        Text(errorText, color = theme.danger, fontWeight = FontWeight.SemiBold)
+    }
+
+    Spacer(Modifier.height(18.dp))
+    ThemedCard(
+        theme = theme,
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = theme.card.copy(alpha = 0.86f)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 28.dp, horizontal = 22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(124.dp)
+                    .alpha(if (hasQuota) 1f else 0.35f)
+                    .shadow(
+                        22.dp,
+                        RoundedCornerShape(34.dp),
+                        ambientColor = theme.primary,
+                        spotColor = theme.primary
+                    )
+                    .clip(RoundedCornerShape(34.dp))
+                    .background(Brush.linearGradient(theme.buttonGradient))
+                    .clickable(enabled = hasQuota) { onScan() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.CameraAlt,
+                    contentDescription = "اسکن سند",
+                    tint = theme.buttonTextColor,
+                    modifier = Modifier.size(54.dp)
+                )
+            }
+            Spacer(Modifier.height(18.dp))
+            Text(
+                if (hasQuota) "اسکن سند" else "سهمیه شما تمام شده است",
+                fontSize = 25.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = theme.ink,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (hasQuota) {
+                    "عکس سؤال را بگیرید و کادر برش را دور سؤال و گزینه‌ها تنظیم کنید."
+                } else {
+                    "برای ادامه استفاده، سهمیه جدید لازم است."
+                },
+                color = theme.muted,
+                textAlign = TextAlign.Center,
+                fontSize = 14.sp
+            )
+        }
+    }
+
+    Spacer(Modifier.height(14.dp))
+    ThemedOutlinedButton(
+        theme = theme,
+        text = "تاریخچهٔ سؤال‌ها",
+        modifier = Modifier.fillMaxWidth()
+    ) { onHistory() }
+}
+
+@Composable
+private fun MinimalHome(
+    theme: AppThemeSpec,
+    session: Session,
+    homeTitle: String,
+    hasCustomName: Boolean,
+    hasQuota: Boolean,
+    progress: Float,
+    errorText: String?,
+    onScan: () -> Unit,
+    onHistory: () -> Unit,
+    onAdmin: () -> Unit,
+    onLogout: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            homeTitle,
+            fontSize = if (hasCustomName) 24.sp else 32.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = theme.ink,
+            lineHeight = 36.sp,
+            maxLines = 2,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = onLogout) { Text("خروج", color = theme.ink) }
+    }
+    Spacer(Modifier.height(18.dp))
+    Box(Modifier.fillMaxWidth().height(1.dp).background(theme.cardBorder))
+    Spacer(Modifier.height(18.dp))
+
+    Text("سهمیه باقی‌مانده", color = theme.muted, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+    Spacer(Modifier.height(4.dp))
+    Row(verticalAlignment = Alignment.Bottom) {
+        Text(
+            if (session.isAdmin) "∞" else session.quotaRemaining.toString(),
+            fontSize = 76.sp,
+            lineHeight = 82.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = theme.ink
+        )
+        Spacer(Modifier.size(10.dp))
+        Text(
+            if (session.isAdmin) "دسترسی نامحدود" else "از ${session.quotaTotal} سؤال",
+            color = theme.muted,
+            fontSize = 16.sp,
+            modifier = Modifier.padding(bottom = 12.dp)
+        )
+    }
+    Spacer(Modifier.height(12.dp))
+    LinearProgressIndicator(
+        progress = { progress },
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(4.dp),
+        color = theme.ink,
+        trackColor = theme.cardBorder
+    )
+
+    if (session.isAdmin) {
+        Spacer(Modifier.height(16.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onAdmin() }
+                .padding(vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column {
+                Text("پنل مدیریت", fontWeight = FontWeight.ExtraBold, color = theme.ink, fontSize = 17.sp)
+                Text("کاربران، سهمیه و تنظیمات سامانه", color = theme.muted, fontSize = 12.sp)
+            }
+            Text("ورود ←", color = theme.ink, fontWeight = FontWeight.Bold)
+        }
+    }
+
+    if (errorText != null) {
+        Spacer(Modifier.height(14.dp))
+        Text(errorText, color = theme.danger, fontWeight = FontWeight.SemiBold)
+    }
+
+    Spacer(Modifier.height(18.dp))
+    ThemedCard(
+        theme = theme,
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (hasQuota) 1f else 0.4f)
+            .clickable(enabled = hasQuota) { onScan() }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(theme.ink),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.CameraAlt,
+                    contentDescription = "اسکن سند",
+                    tint = theme.backgroundBottom,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    if (hasQuota) "اسکن سند" else "سهمیه شما تمام شده است",
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = theme.ink
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    if (hasQuota) "عکس بگیرید، کادر برش را تنظیم کنید و پاسخ را ببینید."
+                    else "برای ادامه استفاده، سهمیه جدید لازم است.",
+                    color = theme.muted,
+                    fontSize = 13.sp,
+                    lineHeight = 20.sp
+                )
+            }
+            Text("←", color = theme.ink, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+
+    Spacer(Modifier.height(12.dp))
+    ThemedOutlinedButton(
+        theme = theme,
+        text = "تاریخچهٔ سؤال‌ها",
+        modifier = Modifier.fillMaxWidth()
+    ) { onHistory() }
+}
+
+@Composable
+private fun RoyalHome(
+    theme: AppThemeSpec,
+    session: Session,
+    homeTitle: String,
+    hasCustomName: Boolean,
+    hasQuota: Boolean,
+    progress: Float,
+    errorText: String?,
+    onScan: () -> Unit,
+    onHistory: () -> Unit,
+    onAdmin: () -> Unit,
+    onLogout: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            homeTitle,
+            fontSize = if (hasCustomName) 23.sp else 27.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = theme.accent,
+            maxLines = 2,
+            lineHeight = 31.sp,
+            textAlign = TextAlign.Start,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = onLogout) { Text("خروج", color = theme.primary, fontWeight = FontWeight.Bold) }
+    }
+    Spacer(Modifier.height(10.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Box(Modifier.weight(1f).height(1.dp).background(theme.primary.copy(alpha = 0.5f)))
+        Text("  ✦  ", color = theme.primary, fontSize = 12.sp)
+        Box(Modifier.weight(1f).height(1.dp).background(theme.primary.copy(alpha = 0.5f)))
+    }
+    Spacer(Modifier.height(18.dp))
+
+    ThemedCard(theme = theme, modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("سهمیه باقی‌مانده", color = theme.muted, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (session.isAdmin) "بی‌نهایت" else session.quotaRemaining.toString(),
+                fontSize = if (session.isAdmin) 42.sp else 60.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = theme.accent
+            )
+            Text(
+                if (session.isAdmin) "دسترسی نامحدود" else "از ${session.quotaTotal} سؤال",
+                color = theme.muted,
+                fontSize = 16.sp
+            )
+            Spacer(Modifier.height(14.dp))
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(99.dp)),
+                color = theme.primary,
+                trackColor = theme.cardAlt
+            )
+        }
+    }
+
+    if (session.isAdmin) {
+        Spacer(Modifier.height(14.dp))
+        ThemedCard(
+            theme = theme,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onAdmin() }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("✦", color = theme.primary, fontSize = 16.sp)
+                    Spacer(Modifier.size(10.dp))
+                    Column {
+                        Text("پنل مدیریت", fontWeight = FontWeight.ExtraBold, color = theme.accent, fontSize = 17.sp)
+                        Text("کاربران، سهمیه و تنظیمات سامانه", color = theme.muted, fontSize = 12.sp)
+                    }
+                }
+                Text("ورود", color = theme.primary, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+
+    if (errorText != null) {
+        Spacer(Modifier.height(14.dp))
+        Text(errorText, color = theme.danger, fontWeight = FontWeight.SemiBold)
+    }
+
+    Spacer(Modifier.height(20.dp))
+    ThemedCard(theme = theme, modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 30.dp, horizontal = 22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(154.dp)
+                    .border(1.5.dp, theme.primary.copy(alpha = 0.8f), CircleShape)
+                    .padding(8.dp)
+                    .alpha(if (hasQuota) 1f else 0.35f)
+                    .clip(CircleShape)
+                    .background(Brush.linearGradient(theme.buttonGradient))
+                    .clickable(enabled = hasQuota) { onScan() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.CameraAlt,
+                    contentDescription = "اسکن سند",
+                    tint = theme.buttonTextColor,
+                    modifier = Modifier.size(60.dp)
+                )
+            }
+            Spacer(Modifier.height(18.dp))
+            Text(
+                if (hasQuota) "اسکن سند" else "سهمیه شما تمام شده است",
+                fontSize = 27.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = theme.accent,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (hasQuota) {
+                    "اول از سؤال عکس بگیرید، بعد کادر برش را فقط دور سؤال و گزینه‌ها بکشید."
+                } else {
+                    "برای ادامه استفاده، سهمیه جدید لازم است."
+                },
+                color = theme.muted,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+
+    Spacer(Modifier.height(14.dp))
+    ThemedOutlinedButton(
+        theme = theme,
+        text = "تاریخچهٔ سؤال‌ها",
+        modifier = Modifier.fillMaxWidth()
+    ) { onHistory() }
 }
 
 @Composable
@@ -1070,6 +1766,7 @@ private fun PreviewScreen(
         }
     }
 
+    val theme = LocalAppTheme.current
     val hasAnswer = answer != null
     val bouncyEnter = fadeIn(tween(200)) +
         scaleIn(initialScale = 0.82f, animationSpec = BouncySpring) +
@@ -1079,7 +1776,7 @@ private fun PreviewScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 24.dp)
+            .padding(horizontal = if (theme.style == AppDesign.Minimal) 18.dp else 24.dp, vertical = 22.dp)
     ) {
         // 1) Newest item at the top: actions before sending, answer + next button after.
         AnimatedVisibility(visible = entered, enter = bouncyEnter) {
@@ -1100,13 +1797,14 @@ private fun PreviewScreen(
             ) { showingAnswer ->
                 if (!showingAnswer) {
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        GradientButton(
+                        ThemedPrimaryButton(
+                            theme = theme,
                             text = if (sending) "در حال ارسال…" else "ارسال سؤال",
                             enabled = !sending && (
                                 if (isVision) visionAutoStarted
                                 else ocrDone && editableText.isNotBlank()
                                 ),
-                            icon = { Icon(Icons.Filled.Send, null, tint = Color.White) }
+                            icon = { Icon(Icons.Filled.Send, null, tint = theme.buttonTextColor) }
                         ) {
                             if (isVision) onSendImage() else onSend(editableText)
                         }
@@ -1115,26 +1813,20 @@ private fun PreviewScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            OutlinedButton(
-                                onClick = onRescan,
+                            ThemedOutlinedButton(
+                                theme = theme,
+                                text = "اسکن مجدد",
+                                modifier = Modifier.weight(1f),
                                 enabled = !sending,
-                                modifier = Modifier.weight(1f).height(54.dp),
-                                shape = RoundedCornerShape(16.dp)
-                            ) {
-                                Icon(Icons.Filled.Refresh, contentDescription = null)
-                                Spacer(Modifier.size(8.dp))
-                                Text("اسکن مجدد")
-                            }
-                            OutlinedButton(
-                                onClick = onCancel,
+                                icon = { Icon(Icons.Filled.Refresh, contentDescription = null, tint = theme.ink) }
+                            ) { onRescan() }
+                            ThemedOutlinedButton(
+                                theme = theme,
+                                text = "انصراف",
+                                modifier = Modifier.weight(1f),
                                 enabled = !sending,
-                                modifier = Modifier.weight(1f).height(54.dp),
-                                shape = RoundedCornerShape(16.dp)
-                            ) {
-                                Icon(Icons.Filled.Close, contentDescription = null)
-                                Spacer(Modifier.size(8.dp))
-                                Text("انصراف")
-                            }
+                                icon = { Icon(Icons.Filled.Close, contentDescription = null, tint = theme.ink) }
+                            ) { onCancel() }
                         }
                     }
                 } else {
@@ -1142,123 +1834,26 @@ private fun PreviewScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(30.dp),
-                            colors = CardDefaults.cardColors(containerColor = Color(0xFFFFFDF7)),
-                            border = BorderStroke(
-                                2.5.dp,
-                                Brush.horizontalGradient(
-                                    listOf(Color(0xFFFF7A00), Color(0xFFF2B705))
-                                )
-                            ),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 12.dp)
-                        ) {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(
-                                            Brush.horizontalGradient(
-                                                listOf(Color(0xFFFF7A00), Color(0xFFF2B705))
-                                            )
-                                        )
-                                        .padding(horizontal = 20.dp, vertical = 16.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(50.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.White.copy(alpha = 0.24f)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.CheckCircle,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(32.dp)
-                                        )
-                                    }
-                                    Spacer(Modifier.size(12.dp))
-                                    Column {
-                                        Text(
-                                            "پاسخ",
-                                            fontSize = 29.sp,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = Color.White
-                                        )
-                                        Text(
-                                            "پاسخ سؤال شما آماده است",
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = Color.White.copy(alpha = 0.92f)
-                                        )
-                                    }
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(18.dp)
-                                        .clip(RoundedCornerShape(20.dp))
-                                        .background(Color(0xFFFFF3D6))
-                                        .padding(horizontal = 18.dp, vertical = 18.dp)
-                                ) {
-                                    SelectionContainer {
-                                        Text(
-                                            answer.orEmpty(),
-                                            fontSize = 22.sp,
-                                            lineHeight = 40.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color(0xFF2A1608)
-                                        )
-                                    }
-                                }
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            copyPlainText(previewContext, "پاسخ", answer.orEmpty())
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                        shape = RoundedCornerShape(14.dp)
-                                    ) {
-                                        Text("کپی پاسخ", fontWeight = FontWeight.Bold)
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            sharePlainText(previewContext, "اشتراک‌گذاری پاسخ", answer.orEmpty())
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                        shape = RoundedCornerShape(14.dp)
-                                    ) {
-                                        Text("اشتراک‌گذاری", fontWeight = FontWeight.Bold)
-                                    }
-                                }
-                            }
-                        }
+                        AnswerCard(theme, answer.orEmpty(), previewContext)
 
                         Spacer(Modifier.height(14.dp))
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(99.dp))
-                                .background(Color(0xFFEAF6F6))
+                                .clip(RoundedCornerShape(if (theme.style == AppDesign.Minimal) 6.dp else 99.dp))
+                                .background(theme.cardAlt)
                                 .padding(horizontal = 18.dp, vertical = 10.dp)
                         ) {
                             Text(
                                 if (isAdmin) "سهمیه باقی‌مانده: بی‌نهایت"
                                 else "سهمیه باقی‌مانده: $quotaRemaining",
-                                color = Ink,
+                                color = theme.ink,
                                 fontWeight = FontWeight.Bold
                             )
                         }
 
                         Spacer(Modifier.height(18.dp))
-                        GradientButton(
+                        ThemedPrimaryButton(
+                            theme = theme,
                             text = if (isAdmin || quotaRemaining > 0) "ارسال سؤال بعدی"
                             else "سهمیه تمام شد",
                             enabled = isAdmin || quotaRemaining > 0,
@@ -1266,13 +1861,15 @@ private fun PreviewScreen(
                                 Icon(
                                     Icons.AutoMirrored.Filled.ArrowForward,
                                     contentDescription = null,
-                                    tint = Color.White
+                                    tint = theme.buttonTextColor
                                 )
                             }
                         ) { onNextQuestion() }
 
                         Spacer(Modifier.height(6.dp))
-                        TextButton(onClick = onCancel) { Text("بازگشت به صفحه سهمیه") }
+                        TextButton(onClick = onCancel) {
+                            Text("بازگشت به صفحه سهمیه", color = theme.primary, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -1282,7 +1879,7 @@ private fun PreviewScreen(
             Spacer(Modifier.height(14.dp))
             Text(
                 errorText,
-                color = Color(0xFFC62828),
+                color = theme.danger,
                 fontWeight = FontWeight.SemiBold
             )
         }
@@ -1291,23 +1888,18 @@ private fun PreviewScreen(
         if (!isVision) {
             Spacer(Modifier.height(18.dp))
             AnimatedVisibility(visible = entered, enter = bouncyEnter) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(24.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color.White),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 5.dp)
-                ) {
+                ThemedCard(theme = theme, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(20.dp)) {
                         Text(
                             "متن استخراج شده از تصویر",
                             fontWeight = FontWeight.ExtraBold,
-                            color = Ink,
+                            color = theme.ink,
                             fontSize = 18.sp
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
                             "اگر متن استخراج شده با متن سوال یکسان نیست، متن رو ویرایش کنید",
-                            color = Color(0xFFC62828),
+                            color = theme.danger,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 13.sp,
                             lineHeight = 20.sp
@@ -1319,21 +1911,22 @@ private fun PreviewScreen(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 CircularProgressIndicator(
-                                    color = Teal,
+                                    color = theme.primary,
                                     modifier = Modifier.size(22.dp)
                                 )
-                                Text("در حال خواندن متن روی گوشی…", color = Muted)
+                                Text("در حال خواندن متن روی گوشی…", color = theme.muted)
                             }
                             else -> {
                                 if (ocrError != null) {
                                     Text(
                                         ocrError ?: "",
-                                        color = Color(0xFFC62828),
+                                        color = theme.danger,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Spacer(Modifier.height(10.dp))
                                 }
-                                OutlinedTextField(
+                                ThemedTextField(
+                                    theme = theme,
                                     value = editableText,
                                     onValueChange = {
                                         editableText = it
@@ -1344,15 +1937,14 @@ private fun PreviewScreen(
                                     placeholder = {
                                         Text(
                                             "متنی پیدا نشد؛ می‌توانید متن سوال را تایپ کنید.",
-                                            color = Muted
+                                            color = theme.muted
                                         )
                                     },
                                     textStyle = TextStyle(
-                                        color = Ink,
+                                        color = theme.ink,
                                         fontSize = 17.sp,
                                         lineHeight = 30.sp
                                     ),
-                                    shape = RoundedCornerShape(16.dp),
                                     minLines = 4,
                                     maxLines = 12
                                 )
@@ -1364,7 +1956,12 @@ private fun PreviewScreen(
                                         },
                                         enabled = !sending
                                     ) {
-                                        Text("بازگردانی به متن اصلی OCR", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                        Text(
+                                            "بازگردانی به متن اصلی OCR",
+                                            color = theme.primary,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
                                     }
                                 }
                             }
@@ -1377,12 +1974,7 @@ private fun PreviewScreen(
         // 3) Image preview at the very bottom.
         Spacer(Modifier.height(18.dp))
         AnimatedVisibility(visible = entered, enter = bouncyEnter) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                elevation = CardDefaults.cardElevation(defaultElevation = 5.dp)
-            ) {
+            ThemedCard(theme = theme, modifier = Modifier.fillMaxWidth()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1396,12 +1988,109 @@ private fun PreviewScreen(
                             contentDescription = "سند اسکن‌شده",
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp)),
+                                .clip(RoundedCornerShape(if (theme.style == AppDesign.Minimal) 6.dp else 16.dp)),
                             contentScale = ContentScale.FillWidth
                         )
                     } else {
-                        CircularProgressIndicator(color = Teal)
+                        CircularProgressIndicator(color = theme.primary)
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AnswerCard(
+    theme: AppThemeSpec,
+    answer: String,
+    context: android.content.Context
+) {
+    val headerGradient = Brush.horizontalGradient(
+        listOf(theme.answerHeaderTop, theme.answerHeaderBottom)
+    )
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(theme.cardCorner),
+        colors = CardDefaults.cardColors(containerColor = theme.card),
+        border = BorderStroke(2.5.dp, headerGradient),
+        elevation = CardDefaults.cardElevation(defaultElevation = if (theme.isDark) 0.dp else 10.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(headerGradient)
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(50.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.24f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Filled.CheckCircle,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(32.dp)
+                    )
+                }
+                Spacer(Modifier.size(12.dp))
+                Column {
+                    Text(
+                        "پاسخ",
+                        fontSize = 29.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color.White
+                    )
+                    Text(
+                        "پاسخ سؤال شما آماده است",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White.copy(alpha = 0.92f)
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp)
+                    .clip(RoundedCornerShape(theme.fieldCorner))
+                    .background(theme.answerCard)
+                    .padding(horizontal = 18.dp, vertical = 18.dp)
+            ) {
+                SelectionContainer {
+                    Text(
+                        answer,
+                        fontSize = 22.sp,
+                        lineHeight = 40.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = theme.answerInk
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                ThemedOutlinedButton(
+                    theme = theme,
+                    text = "کپی پاسخ",
+                    modifier = Modifier.weight(1f)
+                ) {
+                    copyPlainText(context, "پاسخ", answer)
+                }
+                ThemedOutlinedButton(
+                    theme = theme,
+                    text = "اشتراک‌گذاری",
+                    modifier = Modifier.weight(1f)
+                ) {
+                    sharePlainText(context, "اشتراک‌گذاری پاسخ", answer)
                 }
             }
         }
@@ -1414,6 +2103,7 @@ private fun HistoryScreen(
     onBack: () -> Unit,
     onAuthExpired: () -> Unit
 ) {
+    val theme = LocalAppTheme.current
     val context = LocalContext.current
     var items by remember { mutableStateOf<List<HistoryItem>>(emptyList()) }
     var query by remember { mutableStateOf("") }
@@ -1439,20 +2129,21 @@ private fun HistoryScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(PageBackground)
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 22.dp, vertical = 20.dp)
+            .padding(horizontal = if (theme.style == AppDesign.Minimal) 18.dp else 22.dp, vertical = 20.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            TextButton(onClick = onBack) { Text("بازگشت", fontWeight = FontWeight.Bold) }
+            TextButton(onClick = onBack) {
+                Text("بازگشت", color = theme.primary, fontWeight = FontWeight.Bold)
+            }
             Text(
                 "تاریخچهٔ سؤال‌ها",
                 fontSize = 23.sp,
                 fontWeight = FontWeight.ExtraBold,
-                color = Ink,
+                color = theme.ink,
                 modifier = Modifier.padding(start = 6.dp)
             )
         }
@@ -1462,61 +2153,68 @@ private fun HistoryScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            OutlinedTextField(
+            ThemedTextField(
+                theme = theme,
                 value = query,
                 onValueChange = { query = it },
-                label = { Text("جستجو در سؤال‌ها و پاسخ‌ها") },
+                label = { Text("جستجو در سؤال‌ها و پاسخ‌ها", color = theme.muted) },
                 singleLine = true,
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(14.dp)
+                modifier = Modifier.weight(1f)
             )
             TextButton(
                 onClick = { reload += 1 },
                 enabled = !loading
             ) {
-                Text("جستجو", fontWeight = FontWeight.Bold)
+                Text("جستجو", color = theme.primary, fontWeight = FontWeight.Bold)
             }
         }
         if (loading) {
             Spacer(Modifier.height(18.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                CircularProgressIndicator(color = Teal, modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
-                Text("در حال دریافت تاریخچه…", color = Muted)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CircularProgressIndicator(
+                    color = theme.primary,
+                    modifier = Modifier.size(22.dp),
+                    strokeWidth = 2.dp
+                )
+                Text("در حال دریافت تاریخچه…", color = theme.muted)
             }
         }
         if (error != null) {
             Spacer(Modifier.height(12.dp))
-            Text(error ?: "", color = Color(0xFFC62828), fontWeight = FontWeight.SemiBold)
-            TextButton(onClick = { reload += 1 }) { Text("تلاش دوباره") }
+            Text(error ?: "", color = theme.danger, fontWeight = FontWeight.SemiBold)
+            TextButton(onClick = { reload += 1 }) {
+                Text("تلاش دوباره", color = theme.primary)
+            }
         }
         if (!loading && error == null && items.isEmpty()) {
             Spacer(Modifier.height(20.dp))
-            Text("هنوز سؤالی ثبت نشده است.", color = Muted)
+            Text("هنوز سؤالی ثبت نشده است.", color = theme.muted)
         }
         Spacer(Modifier.height(10.dp))
         for (item in items) {
-            Card(
+            ThemedCard(
+                theme = theme,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 6.dp),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
+                    .padding(vertical = 6.dp)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
                         formatTimestamp(item.createdAt),
-                        color = Muted,
+                        color = theme.muted,
                         fontSize = 12.sp
                     )
                     Spacer(Modifier.height(6.dp))
-                    Text("سؤال", color = Teal, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    Text(item.question, color = Ink, fontSize = 15.sp, lineHeight = 24.sp)
+                    Text("سؤال", color = theme.primary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(item.question, color = theme.ink, fontSize = 15.sp, lineHeight = 24.sp)
                     Spacer(Modifier.height(8.dp))
-                    Text("پاسخ", color = Teal, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text("پاسخ", color = theme.success, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     Text(
                         item.answer,
-                        color = Ink,
+                        color = theme.ink,
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
                         lineHeight = 30.sp
@@ -1525,14 +2223,14 @@ private fun HistoryScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         TextButton(onClick = {
                             copyPlainText(context, "پاسخ", item.answer)
-                        }) { Text("کپی پاسخ", fontSize = 13.sp) }
+                        }) { Text("کپی پاسخ", color = theme.primary, fontSize = 13.sp) }
                         TextButton(onClick = {
                             sharePlainText(
                                 context,
                                 "اشتراک‌گذاری",
                                 "سؤال:\n${item.question}\n\nپاسخ:\n${item.answer}"
                             )
-                        }) { Text("اشتراک‌گذاری", fontSize = 13.sp) }
+                        }) { Text("اشتراک‌گذاری", color = theme.primary, fontSize = 13.sp) }
                     }
                 }
             }
@@ -1568,6 +2266,7 @@ private fun UpdateScreen(
     onInstall: () -> Unit,
     onPermission: () -> Unit
 ) {
+    val theme = LocalAppTheme.current
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1579,14 +2278,19 @@ private fun UpdateScreen(
         Box(
             modifier = Modifier
                 .size(96.dp)
-                .clip(RoundedCornerShape(28.dp))
-                .background(Color(0xFFE0F5F5)),
+                .clip(RoundedCornerShape(theme.cardCorner))
+                .background(theme.cardAlt)
+                .then(
+                    if (theme.cardBorderWidth > 0.dp) {
+                        Modifier.border(theme.cardBorderWidth, theme.cardBorder, RoundedCornerShape(theme.cardCorner))
+                    } else Modifier
+                ),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 Icons.Filled.Refresh,
                 contentDescription = null,
-                tint = Teal,
+                tint = theme.primary,
                 modifier = Modifier.size(48.dp)
             )
         }
@@ -1595,7 +2299,7 @@ private fun UpdateScreen(
             "به‌روزرسانی برنامه",
             fontSize = 28.sp,
             fontWeight = FontWeight.ExtraBold,
-            color = Ink,
+            color = theme.ink,
             textAlign = TextAlign.Center
         )
         Spacer(Modifier.height(10.dp))
@@ -1604,25 +2308,25 @@ private fun UpdateScreen(
             UpdateState.Checking -> {
                 Text(
                     "در حال بررسی به‌روزرسانی…",
-                    color = Muted,
+                    color = theme.muted,
                     textAlign = TextAlign.Center
                 )
                 Spacer(Modifier.height(22.dp))
-                CircularProgressIndicator(color = Teal)
+                CircularProgressIndicator(color = theme.primary)
             }
 
             is UpdateState.Downloading -> {
                 Text(
                     "نسخهٔ جدید ${state.info.versionName} در دسترس است",
                     fontWeight = FontWeight.Bold,
-                    color = Ink,
+                    color = theme.ink,
                     textAlign = TextAlign.Center
                 )
                 if (state.info.notes.isNotBlank()) {
                     Spacer(Modifier.height(8.dp))
                     Text(
                         state.info.notes,
-                        color = Muted,
+                        color = theme.muted,
                         textAlign = TextAlign.Center,
                         fontSize = 14.sp
                     )
@@ -1634,19 +2338,19 @@ private fun UpdateScreen(
                         .fillMaxWidth()
                         .height(10.dp)
                         .clip(RoundedCornerShape(99.dp)),
-                    color = Teal,
-                    trackColor = Color(0xFFE3EEF2)
+                    color = theme.primary,
+                    trackColor = theme.cardAlt
                 )
                 Spacer(Modifier.height(12.dp))
                 Text(
                     if (state.progress > 0) "در حال دانلود به‌روزرسانی… ٪${state.progress}"
                     else "در حال دانلود به‌روزرسانی…",
-                    color = Muted
+                    color = theme.muted
                 )
                 Spacer(Modifier.height(14.dp))
                 Text(
                     "برای ادامهٔ استفاده، نصب نسخهٔ جدید الزامی است.",
-                    color = Color(0xFFC62828),
+                    color = theme.danger,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center,
                     fontSize = 14.sp
@@ -1657,14 +2361,14 @@ private fun UpdateScreen(
                 Text(
                     "نسخهٔ جدید ${state.info.versionName} دانلود شد",
                     fontWeight = FontWeight.Bold,
-                    color = Ink,
+                    color = theme.ink,
                     textAlign = TextAlign.Center
                 )
                 if (state.info.notes.isNotBlank()) {
                     Spacer(Modifier.height(8.dp))
                     Text(
                         state.info.notes,
-                        color = Muted,
+                        color = theme.muted,
                         textAlign = TextAlign.Center,
                         fontSize = 14.sp
                     )
@@ -1672,24 +2376,28 @@ private fun UpdateScreen(
                 Spacer(Modifier.height(16.dp))
                 Text(
                     "برای ادامه باید نسخهٔ جدید نصب شود. اگر پنجرهٔ نصب باز نشد، دکمهٔ زیر را بزنید.",
-                    color = Muted,
+                    color = theme.muted,
                     textAlign = TextAlign.Center
                 )
                 Spacer(Modifier.height(22.dp))
                 if (canInstall) {
-                    GradientButton(
+                    ThemedPrimaryButton(
+                        theme = theme,
                         text = "نصب به‌روزرسانی",
-                        icon = { Icon(Icons.Filled.CheckCircle, null, tint = Color.White) }
+                        modifier = Modifier.fillMaxWidth(),
+                        icon = { Icon(Icons.Filled.CheckCircle, null, tint = theme.buttonTextColor) }
                     ) { onInstall() }
                 } else {
-                    GradientButton(
+                    ThemedPrimaryButton(
+                        theme = theme,
                         text = "اجازهٔ نصب به‌روزرسانی",
-                        icon = { Icon(Icons.Filled.CheckCircle, null, tint = Color.White) }
+                        modifier = Modifier.fillMaxWidth(),
+                        icon = { Icon(Icons.Filled.CheckCircle, null, tint = theme.buttonTextColor) }
                     ) { onPermission() }
                     Spacer(Modifier.height(10.dp))
                     Text(
                         "در صفحهٔ بعد گزینهٔ «مجاز کردن از این منبع» را روشن کنید.",
-                        color = Muted,
+                        color = theme.muted,
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center
                     )
@@ -1699,14 +2407,16 @@ private fun UpdateScreen(
             is UpdateState.Error -> {
                 Text(
                     state.message,
-                    color = Color(0xFFC62828),
+                    color = theme.danger,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center
                 )
                 Spacer(Modifier.height(22.dp))
-                GradientButton(
+                ThemedPrimaryButton(
+                    theme = theme,
                     text = "تلاش مجدد",
-                    icon = { Icon(Icons.Filled.Refresh, null, tint = Color.White) }
+                    modifier = Modifier.fillMaxWidth(),
+                    icon = { Icon(Icons.Filled.Refresh, null, tint = theme.buttonTextColor) }
                 ) { onRetry() }
             }
 
@@ -1716,36 +2426,9 @@ private fun UpdateScreen(
         Spacer(Modifier.height(28.dp))
         Text(
             "نسخهٔ فعلی: ${BuildConfig.VERSION_NAME}",
-            color = Muted,
+            color = theme.muted,
             fontSize = 13.sp
         )
-    }
-}
-
-@Composable
-private fun GradientButton(
-    text: String,
-    enabled: Boolean = true,
-    icon: (@Composable () -> Unit)? = null,
-    onClick: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(60.dp)
-            .alpha(if (enabled) 1f else 0.45f)
-            .clip(RoundedCornerShape(18.dp))
-            .background(PrimaryGradient)
-            .clickable(enabled = enabled) { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            if (icon != null) icon()
-            Text(text, color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-        }
     }
 }
 

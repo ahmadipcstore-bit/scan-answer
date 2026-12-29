@@ -7,6 +7,11 @@ const UPDATE_MANIFEST_URLS = [
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const INPUT_MODE_OCR = 'ocr';
 const INPUT_MODE_VISION = 'vision';
+const DEFAULT_TIMEOUT_SECONDS = 30;
+const MIN_TIMEOUT_SECONDS = 10;
+const MAX_TIMEOUT_SECONDS = 120;
+const DEFAULT_THEME = 'classic';
+const VALID_THEMES = ['classic', 'midnight', 'minimal', 'royal'];
 const VISION_QUESTION_PLACEHOLDER = 'تصویر سؤال';
 const VISION_INSTRUCTION = 'سؤال و گزینه‌ها در تصویر زیر مشخص است. پاسخ را طبق دستورالعمل بده.';
 const MAX_IMAGE_BASE64_CHARS = 9_000_000;
@@ -346,6 +351,46 @@ async function getInputMode(env) {
   return INPUT_MODE_OCR;
 }
 
+function normalizeTheme(value) {
+  const theme = String(value ?? '').trim().toLowerCase();
+  return VALID_THEMES.includes(theme) ? theme : '';
+}
+
+async function getTheme(env) {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT value FROM settings WHERE key = 'theme'"
+    ).first();
+    const theme = normalizeTheme(row && row.value);
+    if (theme) return theme;
+  } catch (_) {
+    // The settings table may not exist yet on older databases.
+  }
+  return DEFAULT_THEME;
+}
+
+function normalizeTimeoutSeconds(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const rounded = Math.round(n);
+  if (rounded < MIN_TIMEOUT_SECONDS || rounded > MAX_TIMEOUT_SECONDS) return null;
+  return rounded;
+}
+
+async function getTimeoutSeconds(env) {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT value FROM settings WHERE key = 'timeout_seconds'"
+    ).first();
+    const parsed = normalizeTimeoutSeconds(row && row.value);
+    if (parsed) return parsed;
+  } catch (_) {
+    // The settings table may not exist yet on older databases.
+  }
+  return DEFAULT_TIMEOUT_SECONDS;
+}
+
 async function putSetting(env, key, value, now) {
   await env.DB.prepare(
     'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ' +
@@ -382,6 +427,8 @@ async function handleLogin(request, env) {
     const code = normalizeCode(body.nationalCode);
     if (!isValidCode(code)) return fail('کد ملی باید ۱۰ رقم باشد.', 400);
     const inputMode = await getInputMode(env);
+    const theme = await getTheme(env);
+    const timeoutSeconds = await getTimeoutSeconds(env);
 
     if (code === ADMIN_NATIONAL_CODE) {
       const pin = String(body.pin ?? '').trim();
@@ -397,6 +444,8 @@ async function handleLogin(request, env) {
         quotaRemaining: -1,
         isAdmin: true,
         inputMode,
+        theme,
+        timeoutSeconds,
       };
       return ok({ token, session });
     }
@@ -415,6 +464,8 @@ async function handleLogin(request, env) {
       quotaRemaining: Math.max(0, Number(user.quota_total) - Number(user.used)),
       isAdmin: false,
       inputMode,
+      theme,
+      timeoutSeconds,
     };
     return ok({ token, session });
   } catch (err) {
@@ -443,7 +494,11 @@ async function handleMe(request, env) {
   try {
     const auth = await requireAuth(request, env);
     const inputMode = await getInputMode(env);
-    return ok({ session: { ...sessionFromAuth(auth), inputMode } });
+    const theme = await getTheme(env);
+    const timeoutSeconds = await getTimeoutSeconds(env);
+    return ok({
+      session: { ...sessionFromAuth(auth), inputMode, theme, timeoutSeconds },
+    });
   } catch (err) {
     const parsed = parseHttpError(err, 401);
     return fail(parsed.message, parsed.status);
@@ -668,21 +723,24 @@ async function handleAsk(request, env) {
     }
 
     const systemPrompt = await getSystemPrompt(env);
+    const timeoutSeconds = await getTimeoutSeconds(env);
+    const totalBudgetMs = Math.max(5000, timeoutSeconds * 1000 - 600);
+    const perModelBudgetMs = Math.max(4000, Math.floor(totalBudgetMs * 0.6));
     let answer = '';
     let usedModel = null;
     let lastError = null;
-    const deadline = Date.now() + 24_000;
+    const deadline = Date.now() + totalBudgetMs;
     outer: for (const model of readyModels) {
       for (let attempt = 0; attempt < 2; attempt++) {
         const remainingMs = deadline - Date.now();
-        if (remainingMs < 2500) {
+        if (remainingMs < 2000) {
           lastError = lastError || new AiError('مهلت پاسخ‌گویی سرویس به پایان رسید.', 'timeout');
           break outer;
         }
         const startedAt = Date.now();
         try {
           answer = await callModel(env, model, text, systemPrompt, {
-            timeoutMs: Math.min(image ? 15_000 : 13_000, remainingMs),
+            timeoutMs: Math.max(1500, Math.min(remainingMs - 250, perModelBudgetMs)),
             imageBase64: image ? image.base64 : '',
             imageMime: image ? image.mime : 'image/jpeg',
           });
@@ -700,7 +758,7 @@ async function handleAsk(request, env) {
             err &&
             err.kind === 'rate_limit' &&
             waitMs > 0 &&
-            waitMs <= deadline - Date.now() - 2500
+            waitMs <= deadline - Date.now() - 2000
           ) {
             await sleep(waitMs);
             continue;
@@ -710,11 +768,18 @@ async function handleAsk(request, env) {
       }
     }
     if (!answer) {
+      const kind = lastError && lastError.kind;
+      const timedOut = kind === 'timeout' || Date.now() >= deadline - 600;
       if (auth.isAdmin) {
         const detail = lastError && lastError.message ? lastError.message : 'نامشخص';
-        return fail(`هیچ‌کدام از مدل‌های فعال پاسخ ندادند. آخرین خطا: ${detail}`, 502);
+        return fail(
+          `هیچ‌کدام از مدل‌های فعال پاسخ ندادند. آخرین خطا: ${detail}`,
+          timedOut ? 504 : 502
+        );
       }
-      const kind = lastError && lastError.kind;
+      if (timedOut) {
+        return fail('زمان انتظار پاسخ به پایان رسید. لطفاً دوباره تلاش کنید.', 504);
+      }
       if (kind === 'rate_limit') {
         return fail('سرویس کمی شلوغ است. لطفاً چند لحظه بعد دوباره تلاش کنید.', 502);
       }
@@ -1074,13 +1139,17 @@ async function handleAdmin(request, env, subPath) {
       if (parts.length === 1 && method === 'GET') {
         const systemPrompt = await getSystemPrompt(env);
         const inputMode = await getInputMode(env);
-        return ok({ systemPrompt, inputMode });
+        const theme = await getTheme(env);
+        const timeoutSeconds = await getTimeoutSeconds(env);
+        return ok({ systemPrompt, inputMode, theme, timeoutSeconds });
       }
       if (parts.length === 1 && method === 'PUT') {
         const body = await readJson(request);
         const hasPrompt = Object.prototype.hasOwnProperty.call(body, 'systemPrompt');
         const hasMode = Object.prototype.hasOwnProperty.call(body, 'inputMode');
-        if (!hasPrompt && !hasMode) {
+        const hasTheme = Object.prototype.hasOwnProperty.call(body, 'theme');
+        const hasTimeout = Object.prototype.hasOwnProperty.call(body, 'timeoutSeconds');
+        if (!hasPrompt && !hasMode && !hasTheme && !hasTimeout) {
           return fail('مقداری برای ذخیره ارسال نشده است.', 400);
         }
         let effective = '';
@@ -1096,12 +1165,31 @@ async function handleAdmin(request, env, subPath) {
           mode = normalizeInputMode(body.inputMode);
           if (!mode) return fail('حالت ارسال سؤال نامعتبر است.', 400);
         }
+        let theme = '';
+        if (hasTheme) {
+          theme = normalizeTheme(body.theme);
+          if (!theme) return fail('تم انتخاب‌شده نامعتبر است.', 400);
+        }
+        let timeoutSeconds = null;
+        if (hasTimeout) {
+          timeoutSeconds = normalizeTimeoutSeconds(body.timeoutSeconds);
+          if (!timeoutSeconds) {
+            return fail(
+              `زمان انتظار باید بین ${MIN_TIMEOUT_SECONDS} تا ${MAX_TIMEOUT_SECONDS} ثانیه باشد.`,
+              400
+            );
+          }
+        }
         const now = Date.now();
         if (hasPrompt) await putSetting(env, 'system_prompt', effective, now);
         if (hasMode) await putSetting(env, 'input_mode', mode, now);
+        if (hasTheme) await putSetting(env, 'theme', theme, now);
+        if (hasTimeout) await putSetting(env, 'timeout_seconds', String(timeoutSeconds), now);
         return ok({
           systemPrompt: await getSystemPrompt(env),
           inputMode: await getInputMode(env),
+          theme: await getTheme(env),
+          timeoutSeconds: await getTimeoutSeconds(env),
         });
       }
       if (parts.length === 2 && parts[1] === 'pin' && method === 'PUT') {
@@ -1349,16 +1437,23 @@ async function handleAdmin(request, env, subPath) {
       if (parts.length === 3 && parts[2] === 'move' && method === 'POST') {
         const id = decodeURIComponent(parts[1]);
         const body = await readJson(request);
-        const up = body.up === true;
-        if (typeof body.up !== 'boolean') return fail('جهت جابه‌جایی نامعتبر است.', 400);
+        const position = String(body.position ?? '').trim().toLowerCase();
+        const hasPosition = ['first', 'last', 'up', 'down'].includes(position);
+        const hasUp = typeof body.up === 'boolean';
+        if (!hasPosition && !hasUp) return fail('جهت جابه‌جایی نامعتبر است.', 400);
         const rows = await env.DB.prepare(
           'SELECT id FROM models ORDER BY position ASC, created_at ASC'
         ).all();
         const list = rows.results || [];
         const index = list.findIndex((row) => row.id === id);
         if (index < 0) return fail('مدل پیدا نشد.', 404);
-        const target = up ? index - 1 : index + 1;
-        if (target >= 0 && target < list.length) {
+        let target;
+        if (position === 'first') target = 0;
+        else if (position === 'last') target = list.length - 1;
+        else if (position === 'up') target = index - 1;
+        else if (position === 'down') target = index + 1;
+        else target = hasUp && body.up === true ? index - 1 : index + 1;
+        if (target >= 0 && target < list.length && target !== index) {
           const item = list.splice(index, 1)[0];
           list.splice(target, 0, item);
           const now = Date.now();

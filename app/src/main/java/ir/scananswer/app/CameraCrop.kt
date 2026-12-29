@@ -96,6 +96,7 @@ fun CameraScreen(
     onCancel: () -> Unit
 ) {
     val context = LocalContext.current
+    val theme = LocalAppTheme.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var hasPermission by remember {
         mutableStateOf(
@@ -125,7 +126,7 @@ fun CameraScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(theme.cropBackground)
     ) {
         if (hasPermission) {
             AndroidView(
@@ -170,14 +171,17 @@ fun CameraScreen(
             ) {
                 Text(
                     "برای عکس گرفتن از سند، اجازهٔ دوربین لازم است.",
-                    color = Color.White,
+                    color = theme.cropText,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 Spacer(Modifier.height(18.dp))
                 Button(
                     onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
-                    colors = ButtonDefaults.buttonColors(containerColor = CameraTeal)
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = theme.primary,
+                        contentColor = theme.onPrimary
+                    )
                 ) {
                     Text("دادن اجازهٔ دوربین")
                 }
@@ -193,11 +197,11 @@ fun CameraScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onCancel) {
-                Icon(Icons.Filled.Close, contentDescription = "بستن", tint = Color.White)
+                Icon(Icons.Filled.Close, contentDescription = "بستن", tint = theme.cropText)
             }
             Text(
                 "از سؤال عکس بگیرید",
-                color = Color.White,
+                color = theme.cropText,
                 fontSize = 19.sp,
                 fontWeight = FontWeight.ExtraBold
             )
@@ -208,7 +212,7 @@ fun CameraScreen(
                 Icon(
                     if (torchOn) Icons.Filled.FlashOn else Icons.Filled.FlashOff,
                     contentDescription = "فلاش",
-                    tint = Color.White
+                    tint = theme.cropText
                 )
             }
         }
@@ -227,8 +231,11 @@ fun CameraScreen(
         Button(
             onClick = { galleryLauncher.launch("image/*") },
             enabled = !capturing,
-            shape = RoundedCornerShape(18.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E3448)),
+            shape = RoundedCornerShape(theme.buttonCorner),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = theme.card,
+                contentColor = theme.ink
+            ),
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .padding(start = 24.dp, bottom = 48.dp)
@@ -236,11 +243,11 @@ fun CameraScreen(
             Icon(
                 Icons.Filled.PhotoLibrary,
                 contentDescription = null,
-                tint = Color.White,
+                tint = theme.ink,
                 modifier = Modifier.size(20.dp)
             )
             Spacer(Modifier.size(8.dp))
-            Text("گالری", color = Color.White, fontWeight = FontWeight.Bold)
+            Text("گالری", color = theme.ink, fontWeight = FontWeight.Bold)
         }
 
         Box(
@@ -273,14 +280,17 @@ fun CameraScreen(
                     )
                 },
                 enabled = hasPermission && !capturing,
-                shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = CameraTeal),
+                shape = if (theme.style == AppDesign.Minimal) RoundedCornerShape(18.dp) else CircleShape,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = theme.primary,
+                    contentColor = theme.onPrimary
+                ),
                 modifier = Modifier.size(84.dp)
             ) {
                 Icon(
                     Icons.Filled.CameraAlt,
                     contentDescription = "عکس بگیر",
-                    tint = Color.White,
+                    tint = theme.onPrimary,
                     modifier = Modifier.size(38.dp)
                 )
             }
@@ -301,6 +311,8 @@ fun CropScreen(
     onCancel: () -> Unit,
     useTextBoundsFallback: Boolean = true
 ) {
+    val theme = LocalAppTheme.current
+    val cropAccent = if (theme.style == AppDesign.Minimal) theme.accent else theme.primary
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var rotation by remember(uri) { mutableFloatStateOf(0f) }
@@ -389,7 +401,7 @@ fun CropScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF0B1C2C))
+            .background(theme.cropBackground)
             .padding(16.dp)
     ) {
         Row(
@@ -398,11 +410,11 @@ fun CropScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onCancel) {
-                Icon(Icons.Filled.Close, contentDescription = "بستن", tint = Color.White)
+                Icon(Icons.Filled.Close, contentDescription = "بستن", tint = theme.cropText)
             }
             Text(
                 "برش سؤال و گزینه‌ها",
-                color = Color.White,
+                color = theme.cropText,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.ExtraBold
             )
@@ -410,13 +422,13 @@ fun CropScreen(
                 Icon(
                     Icons.Filled.RotateRight,
                     contentDescription = "چرخش",
-                    tint = Color.White
+                    tint = theme.cropText
                 )
             }
         }
         Text(
             statusNote,
-            color = Color(0xFFB0C4DE),
+            color = theme.cropMuted,
             fontSize = 14.sp,
             modifier = Modifier.padding(vertical = 8.dp)
         )
@@ -429,7 +441,7 @@ fun CropScreen(
         ) {
             val currentBitmap = bitmap
             if (currentBitmap == null) {
-                Text("عکس خوانده نشد.", color = Color.White)
+                Text("عکس خوانده نشد.", color = theme.cropText)
             } else {
                 val density = LocalDensity.current
                 val maxWidthPx = with(density) { maxWidth.toPx() }
@@ -521,14 +533,14 @@ fun CropScreen(
                         }
                         drawPath(
                             path = path,
-                            color = CameraTeal,
+                            color = cropAccent,
                             style = Stroke(width = 3.dp.toPx())
                         )
                         val handleRadius = 11.dp.toPx()
                         for (i in 0..3) {
                             val corner = Offset(quad[i * 2] * w, quad[i * 2 + 1] * h)
-                            drawCircle(Color.White, handleRadius, corner)
-                            drawCircle(CameraTeal, handleRadius * 0.62f, corner)
+                            drawCircle(theme.cropText, handleRadius, corner)
+                            drawCircle(cropAccent, handleRadius * 0.62f, corner)
                         }
                     }
                 }
@@ -543,11 +555,12 @@ fun CropScreen(
             OutlinedButton(
                 onClick = onRetake,
                 modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(16.dp)
+                shape = RoundedCornerShape(theme.buttonCorner),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = theme.cropText)
             ) {
-                Icon(Icons.Filled.Refresh, contentDescription = null, tint = Color.White)
+                Icon(Icons.Filled.Refresh, contentDescription = null, tint = theme.cropText)
                 Spacer(Modifier.size(8.dp))
-                Text("عکس دوباره", color = Color.White)
+                Text("عکس دوباره", color = theme.cropText)
             }
             Button(
                 onClick = {
@@ -579,11 +592,15 @@ fun CropScreen(
                 },
                 enabled = bitmap != null && !confirming,
                 modifier = Modifier.weight(1.4f),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = CameraTeal)
+                shape = RoundedCornerShape(theme.buttonCorner),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = cropAccent,
+                    contentColor = theme.onPrimary
+                )
             ) {
                 Text(
                     if (confirming) "در حال برش…" else "برش و ادامه",
+                    color = theme.onPrimary,
                     fontWeight = FontWeight.ExtraBold,
                     fontSize = 17.sp
                 )

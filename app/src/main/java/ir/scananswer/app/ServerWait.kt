@@ -40,15 +40,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
-private val WaitTeal = Color(0xFF0AA6A6)
-private val WaitInk = Color(0xFF102A43)
-private val WaitMuted = Color(0xFF627D98)
-private val WaitWarn = Color(0xFFD97706)
-
 data class BusyInfo(
     val message: String,
     val startedAt: Long = android.os.SystemClock.elapsedRealtime(),
-    val showTimer: Boolean = true
+    val showTimer: Boolean = true,
+    val timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
 )
 
 data class TimeoutPrompt(
@@ -56,18 +52,23 @@ data class TimeoutPrompt(
     val retry: () -> Unit
 )
 
-/** Seconds elapsed since [startedAt], capped at the 30-second server timeout. */
+/** Seconds elapsed since [startedAt], capped at the configured timeout. */
 @Composable
-fun rememberElapsedSeconds(startedAt: Long, running: Boolean = true): Int {
-    var seconds by remember(startedAt, running) { mutableStateOf(0) }
-    LaunchedEffect(startedAt, running) {
+fun rememberElapsedSeconds(
+    startedAt: Long,
+    running: Boolean = true,
+    timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
+): Int {
+    val limit = sanitizeTimeoutSeconds(timeoutSeconds)
+    var seconds by remember(startedAt, running, limit) { mutableStateOf(0) }
+    LaunchedEffect(startedAt, running, limit) {
         if (!running) return@LaunchedEffect
         while (true) {
             val elapsed = ((android.os.SystemClock.elapsedRealtime() - startedAt) / 1000L)
                 .toInt()
-                .coerceIn(0, SERVER_TIMEOUT_SECONDS)
+                .coerceIn(0, limit)
             seconds = elapsed
-            if (elapsed >= SERVER_TIMEOUT_SECONDS) break
+            if (elapsed >= limit) break
             delay(250)
         }
     }
@@ -79,23 +80,26 @@ fun rememberElapsedSeconds(startedAt: Long, running: Boolean = true): Int {
 fun ServerWaitTimerLine(
     startedAt: Long,
     modifier: Modifier = Modifier,
-    textPrefix: String = "در حال ارسال به سرور…"
+    textPrefix: String = "در حال ارسال به سرور…",
+    timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
 ) {
-    val seconds = rememberElapsedSeconds(startedAt)
+    val theme = LocalAppTheme.current
+    val limit = sanitizeTimeoutSeconds(timeoutSeconds)
+    val seconds = rememberElapsedSeconds(startedAt, timeoutSeconds = limit)
     Column(modifier = modifier) {
         LinearProgressIndicator(
-            progress = { (seconds.toFloat() / SERVER_TIMEOUT_SECONDS).coerceIn(0f, 1f) },
+            progress = { (seconds.toFloat() / limit).coerceIn(0f, 1f) },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(6.dp)
                 .clip(RoundedCornerShape(99.dp)),
-            color = WaitTeal,
-            trackColor = Color(0xFFE3EEF2)
+            color = theme.primary,
+            trackColor = theme.cardAlt
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            "$textPrefix $seconds ثانیه از $SERVER_TIMEOUT_SECONDS ثانیه",
-            color = WaitMuted,
+            "$textPrefix $seconds ثانیه از $limit ثانیه",
+            color = theme.muted,
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold
         )
@@ -106,11 +110,13 @@ fun ServerWaitTimerLine(
 @Composable
 fun ServerBusyOverlay(info: BusyInfo?) {
     if (info == null) return
-    val seconds = rememberElapsedSeconds(info.startedAt, info.showTimer)
+    val theme = LocalAppTheme.current
+    val limit = sanitizeTimeoutSeconds(info.timeoutSeconds)
+    val seconds = rememberElapsedSeconds(info.startedAt, info.showTimer, limit)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.White.copy(alpha = 0.78f))
+            .background(theme.overlayScrim)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
@@ -121,46 +127,49 @@ fun ServerBusyOverlay(info: BusyInfo?) {
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 28.dp),
-            shape = RoundedCornerShape(24.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White),
-            elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
+            shape = RoundedCornerShape(theme.cardCorner),
+            colors = CardDefaults.cardColors(containerColor = theme.overlayCard),
+            border = if (theme.cardBorderWidth > 0.dp) {
+                androidx.compose.foundation.BorderStroke(theme.cardBorderWidth, theme.cardBorder)
+            } else null,
+            elevation = CardDefaults.cardElevation(defaultElevation = if (theme.isDark) 0.dp else 8.dp)
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 26.dp, vertical = 26.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                CircularProgressIndicator(color = WaitTeal)
+                CircularProgressIndicator(color = theme.primary)
                 Text(
                     info.message,
-                    color = WaitInk,
+                    color = theme.ink,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center,
                     lineHeight = 24.sp
                 )
                 if (info.showTimer) {
                     LinearProgressIndicator(
-                        progress = { (seconds.toFloat() / SERVER_TIMEOUT_SECONDS).coerceIn(0f, 1f) },
+                        progress = { (seconds.toFloat() / limit).coerceIn(0f, 1f) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(8.dp)
                             .clip(RoundedCornerShape(99.dp)),
-                        color = WaitTeal,
-                        trackColor = Color(0xFFE3EEF2)
+                        color = theme.primary,
+                        trackColor = theme.cardAlt
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            "زمان: $seconds از $SERVER_TIMEOUT_SECONDS ثانیه",
-                            color = WaitMuted,
+                            "زمان: $seconds از $limit ثانیه",
+                            color = theme.muted,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            "حداکثر $SERVER_TIMEOUT_SECONDS ثانیه",
-                            color = WaitMuted,
+                            "حداکثر $limit ثانیه",
+                            color = theme.muted,
                             fontSize = 12.sp
                         )
                     }
@@ -170,19 +179,21 @@ fun ServerBusyOverlay(info: BusyInfo?) {
     }
 }
 
-/** Warning shown when a server request exceeds the 30-second limit. */
+/** Warning shown when a server request exceeds the configured wait limit. */
 @Composable
 fun TimeoutWarningDialog(
     prompt: TimeoutPrompt,
     onDismiss: () -> Unit
 ) {
+    val theme = LocalAppTheme.current
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = theme.overlayCard,
         icon = {
             Icon(
                 Icons.Filled.Warning,
                 contentDescription = null,
-                tint = WaitWarn,
+                tint = theme.warning,
                 modifier = Modifier.size(38.dp)
             )
         },
@@ -190,14 +201,14 @@ fun TimeoutWarningDialog(
             Text(
                 "کیفیت اینترنت پایین است",
                 fontWeight = FontWeight.ExtraBold,
-                color = WaitInk,
+                color = theme.ink,
                 textAlign = TextAlign.Center
             )
         },
         text = {
             Text(
                 prompt.message,
-                color = WaitMuted,
+                color = theme.muted,
                 textAlign = TextAlign.Center,
                 lineHeight = 24.sp
             )
@@ -209,12 +220,12 @@ fun TimeoutWarningDialog(
                     prompt.retry()
                 }
             ) {
-                Text("تلاش دوباره", fontWeight = FontWeight.ExtraBold, color = WaitTeal)
+                Text("تلاش دوباره", fontWeight = FontWeight.ExtraBold, color = theme.primary)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("انصراف", color = WaitMuted)
+                Text("انصراف", color = theme.muted)
             }
         }
     )
