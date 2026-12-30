@@ -20,8 +20,8 @@ android {
         applicationId = "ir.scananswer.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 30
-        versionName = "0.22.1"
+        versionCode = 31
+        versionName = "0.23.0"
         ndk {
             // Keep the APK smaller; modern phones (incl. Galaxy S24 FE) are arm64.
             abiFilters += "arm64-v8a"
@@ -92,7 +92,7 @@ dependencies {
     implementation("androidx.camera:camera-view:1.3.4")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
 
-    // Bina 0.4 Microscopy (Reza2kn, CC BY-NC 4.0): local Persian OCR via ONNX models in assets.
+    // Ketab OCR 1.8.1 (iw4p, Apache-2.0): local Persian OCR via ONNX models in assets.
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 
     // HTTP client with custom DNS fallback for the Cloudflare Worker backend.

@@ -426,8 +426,8 @@ fun CropScreen(
         }
         val bounds = withContext(Dispatchers.Default) {
             try {
-                BinaOcr.ensureModels(context)
-                BinaOcr(context).textBounds(current)
+                KetabOcr.ensureModels(context)
+                KetabOcr(context).textBounds(current)
             } catch (e: Exception) {
                 null
             }

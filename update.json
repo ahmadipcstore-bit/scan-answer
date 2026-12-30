@@ -1,7 +1,7 @@
 {
-  "versionCode": 30,
-  "versionName": "0.22.1",
-  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.22.1/ScanAnswer-v0.22.1-release.apk",
-  "sha256": "05495b1dc5a5d419c4b75632d6094771c58ac4bb9eebb0c35fecafc803fd311f",
-  "notes": "نسخهٔ ۰.۲۲.۱ — اصلاح تشخیص محدودهٔ سؤال در برابر بازتاب نور و چرخش خودکار عکس‌های افقی/کج پیش از برش."
+  "versionCode": 31,
+  "versionName": "0.23.0",
+  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.23.0/ScanAnswer-v0.23.0-release.apk",
+  "sha256": "e66074d6d52bd03f429065a31ee5358a67f3b72f5b3abdbe7d81364d7b9b2b17",
+  "notes": "نسخهٔ ۰.۲۳.۰ — جایگزینی موتور خواندن متن با Ketab OCR (خوانندهٔ v10 و خط‌یاب PP-OCRv5) برای دقت بیشتر در متن فارسی و انگلیسی؛ بهبود حذف حاشیه‌های تیره و کادرهای تیک گزینه‌ها هنگام خواندن متن."
 }

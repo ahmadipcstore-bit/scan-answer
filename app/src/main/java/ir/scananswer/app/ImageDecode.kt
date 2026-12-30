@@ -131,9 +131,8 @@ fun encodeImageBase64ForUpload(
 }
 
 /**
- * Per-channel contrast stretch with a 1% histogram cutoff (PIL autocontrast).
- * Tested on Ali's photos: it improved Bina OCR score on every sample and
- * makes the scanned page visibly clearer.
+ * Per-channel contrast stretch with a 1% histogram cutoff (PIL autocontrast):
+ * makes the scanned page preview visibly clearer before OCR/sending.
  */
 fun autocontrastBitmap(bitmap: Bitmap): Bitmap {
     val width = bitmap.width

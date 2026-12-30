@@ -214,7 +214,7 @@ private fun ScanAnswerApp() {
             .apply()
         true
     }
-    var binaOcr by remember { mutableStateOf<BinaOcr?>(null) }
+    var ketabOcr by remember { mutableStateOf<KetabOcr?>(null) }
 
     var busyInfo by remember { mutableStateOf<BusyInfo?>(null) }
     var timeoutPrompt by remember { mutableStateOf<TimeoutPrompt?>(null) }
@@ -399,9 +399,9 @@ private fun ScanAnswerApp() {
         }
     }
 
-    suspend fun runLocalOcr(uri: Uri): BinaOcr.OcrResult {
-        if (!BinaOcr.modelsReady(context)) {
-            BinaOcr.ensureModels(context) { percent ->
+    suspend fun runLocalOcr(uri: Uri): KetabOcr.OcrResult {
+        if (!KetabOcr.modelsReady(context)) {
+            KetabOcr.ensureModels(context) { percent ->
                 busyInfo = BusyInfo(
                     message = "در حال آماده‌سازی خواندن متن روی گوشی… ٪$percent",
                     showTimer = false
@@ -409,8 +409,8 @@ private fun ScanAnswerApp() {
             }
             busyInfo = null
         }
-        val ocr = binaOcr ?: withContext(Dispatchers.IO) { BinaOcr(context) }
-            .also { binaOcr = it }
+        val ocr = ketabOcr ?: withContext(Dispatchers.IO) { KetabOcr(context) }
+            .also { ketabOcr = it }
         return ocr.read(uri)
     }
 
@@ -1835,7 +1835,7 @@ private fun PreviewScreen(
     inputMode: String,
     hasPreviousAnswer: Boolean,
     onViewPrevious: () -> Unit,
-    onOcr: suspend (Uri) -> BinaOcr.OcrResult,
+    onOcr: suspend (Uri) -> KetabOcr.OcrResult,
     onRescan: () -> Unit,
     onCancel: () -> Unit,
     onSend: (String) -> Unit,

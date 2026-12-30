@@ -118,7 +118,7 @@ fun AdminPanelScreen(
     onAuthExpired: () -> Unit,
     onBack: () -> Unit,
     onSettingsChanged: (themeId: String, inputMode: String, timeoutSeconds: Int) -> Unit,
-    onOcr: suspend (Uri) -> BinaOcr.OcrResult
+    onOcr: suspend (Uri) -> KetabOcr.OcrResult
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
