@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RotateRight
+import androidx.compose.material.icons.filled.Send
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -96,7 +97,8 @@ fun CameraScreen(
     onCaptured: (Uri) -> Unit,
     onCancel: () -> Unit,
     hasPreviousAnswer: Boolean = false,
-    onViewPrevious: () -> Unit = {}
+    onViewPrevious: () -> Unit = {},
+    allowGallery: Boolean = false
 ) {
     val context = LocalContext.current
     val theme = LocalAppTheme.current
@@ -258,27 +260,29 @@ fun CameraScreen(
             }
         }
 
-        // Pick an existing photo from the gallery (works without camera permission).
-        Button(
-            onClick = { galleryLauncher.launch("image/*") },
-            enabled = !capturing,
-            shape = RoundedCornerShape(theme.buttonCorner),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = theme.card,
-                contentColor = theme.ink
-            ),
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(start = 24.dp, bottom = 48.dp)
-        ) {
-            Icon(
-                Icons.Filled.PhotoLibrary,
-                contentDescription = null,
-                tint = theme.ink,
-                modifier = Modifier.size(20.dp)
-            )
-            Spacer(Modifier.size(8.dp))
-            Text("گالری", color = theme.ink, fontWeight = FontWeight.Bold)
+        // Gallery access is kept for the admin only; normal users scan with the camera.
+        if (allowGallery) {
+            Button(
+                onClick = { galleryLauncher.launch("image/*") },
+                enabled = !capturing,
+                shape = RoundedCornerShape(theme.buttonCorner),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = theme.card,
+                    contentColor = theme.ink
+                ),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 24.dp, bottom = 48.dp)
+            ) {
+                Icon(
+                    Icons.Filled.PhotoLibrary,
+                    contentDescription = null,
+                    tint = theme.ink,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.size(6.dp))
+                Text("گالری", color = theme.ink, fontWeight = FontWeight.Bold)
+            }
         }
 
         Box(
@@ -596,63 +600,70 @@ fun CropScreen(
         }
 
         Spacer(Modifier.height(14.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        OutlinedButton(
+            onClick = onRetake,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
+            shape = RoundedCornerShape(theme.buttonCorner),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = theme.cropText)
         ) {
-            OutlinedButton(
-                onClick = onRetake,
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(theme.buttonCorner),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = theme.cropText)
-            ) {
-                Icon(Icons.Filled.Refresh, contentDescription = null, tint = theme.cropText)
-                Spacer(Modifier.size(8.dp))
-                Text("عکس دوباره", color = theme.cropText)
-            }
-            Button(
-                onClick = {
-                    val currentBitmap = bitmap ?: return@Button
-                    if (confirming) return@Button
-                    confirming = true
-                    scope.launch {
-                        try {
-                            val selected = quad.copyOf()
-                            val cropped = withContext(Dispatchers.Default) {
-                                DocumentScan.warp(currentBitmap, selected)
-                            }
-                            val file = File(
-                                context.cacheDir,
-                                "crop_${System.currentTimeMillis()}.jpg"
-                            )
-                            withContext(Dispatchers.IO) {
-                                FileOutputStream(file).use { output ->
-                                    cropped.compress(Bitmap.CompressFormat.JPEG, 95, output)
-                                }
-                            }
-                            confirming = false
-                            onCropped(Uri.fromFile(file))
-                        } catch (e: Exception) {
-                            confirming = false
-                            statusNote = "برش ناموفق بود: ${e.message ?: "خطای نامشخص"}"
+            Icon(Icons.Filled.Refresh, contentDescription = null, tint = theme.cropText)
+            Spacer(Modifier.size(8.dp))
+            Text("عکس دوباره", color = theme.cropText)
+        }
+        Spacer(Modifier.height(10.dp))
+        Button(
+            onClick = {
+                val currentBitmap = bitmap ?: return@Button
+                if (confirming) return@Button
+                confirming = true
+                scope.launch {
+                    try {
+                        val selected = quad.copyOf()
+                        val cropped = withContext(Dispatchers.Default) {
+                            DocumentScan.warp(currentBitmap, selected)
                         }
+                        val file = File(
+                            context.cacheDir,
+                            "crop_${System.currentTimeMillis()}.jpg"
+                        )
+                        withContext(Dispatchers.IO) {
+                            FileOutputStream(file).use { output ->
+                                cropped.compress(Bitmap.CompressFormat.JPEG, 95, output)
+                            }
+                        }
+                        confirming = false
+                        onCropped(Uri.fromFile(file))
+                    } catch (e: Exception) {
+                        confirming = false
+                        statusNote = "برش ناموفق بود: ${e.message ?: "خطای نامشخص"}"
                     }
-                },
-                enabled = bitmap != null && !confirming,
-                modifier = Modifier.weight(1.4f),
-                shape = RoundedCornerShape(theme.buttonCorner),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = cropAccent,
-                    contentColor = theme.onPrimary
-                )
-            ) {
-                Text(
-                    if (confirming) "در حال برش…" else "برش و ادامه",
-                    color = theme.onPrimary,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontSize = 17.sp
-                )
-            }
+                }
+            },
+            enabled = bitmap != null && !confirming,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(66.dp),
+            shape = RoundedCornerShape(theme.buttonCorner),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = cropAccent,
+                contentColor = theme.onPrimary
+            )
+        ) {
+            Icon(
+                Icons.Filled.Send,
+                contentDescription = null,
+                tint = theme.onPrimary,
+                modifier = Modifier.size(24.dp)
+            )
+            Spacer(Modifier.size(10.dp))
+            Text(
+                if (confirming) "در حال ارسال…" else "ارسال",
+                color = theme.onPrimary,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 22.sp
+            )
         }
     }
 }

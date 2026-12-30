@@ -1651,7 +1651,7 @@ fun AdminPanelScreen(
                     Spacer(Modifier.height(10.dp))
                     InputModeOption(
                         title = "۱) اول OCR، بعد ارسال متن",
-                        description = "متن سؤال روی گوشی استخراج و قابل ویرایش می‌شود، سپس متن برای مدل ارسال می‌شود.",
+                        description = "بعد از برش، متن سؤال روی گوشی خوانده و بلافاصله برای مدل ارسال می‌شود؛ متن استخراج‌شده نمایش داده نمی‌شود.",
                         selected = inputMode == "ocr",
                         enabled = !busyAction,
                         onClick = { changeInputMode("ocr") }
@@ -1667,7 +1667,7 @@ fun AdminPanelScreen(
                     Spacer(Modifier.height(8.dp))
                     InputModeOption(
                         title = "۳) ترکیبی: تصویر + متن OCR",
-                        description = "بعد از برش، متن سؤال روی گوشی استخراج و قابل ویرایش می‌شود، سپس هم تصویر سؤال و هم متن OCR با هم برای مدل ارسال می‌شوند. مدل باید از ورودی تصویری پشتیبانی کند؛ در صورت خطا مدل بعدی امتحان می‌شود.",
+                        description = "بعد از برش، متن سؤال روی گوشی خوانده می‌شود و هم تصویر سؤال و هم متن OCR با هم برای مدل ارسال می‌شوند؛ متن استخراج‌شده نمایش داده نمی‌شود. مدل باید از ورودی تصویری پشتیبانی کند؛ در صورت خطا مدل بعدی امتحان می‌شود.",
                         selected = inputMode == "both",
                         enabled = !busyAction,
                         onClick = { changeInputMode("both") }

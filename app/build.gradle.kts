@@ -20,8 +20,8 @@ android {
         applicationId = "ir.scananswer.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 31
-        versionName = "0.23.0"
+        versionCode = 32
+        versionName = "0.24.0"
         ndk {
             // Keep the APK smaller; modern phones (incl. Galaxy S24 FE) are arm64.
             abiFilters += "arm64-v8a"

@@ -30,8 +30,7 @@ const val MIN_TIMEOUT_SECONDS = 10
 const val MAX_TIMEOUT_SECONDS = 120
 const val SERVER_TIMEOUT_SECONDS = DEFAULT_TIMEOUT_SECONDS
 private const val UPLOAD_TIMEOUT_MS = 180_000L
-const val LOW_INTERNET_MESSAGE =
-    "کیفیت اینترنت شما پایین است. لطفاً اتصال خود را بررسی کرده و دوباره تلاش کنید."
+const val LOW_INTERNET_MESSAGE = "کیفیت اینترنت شما مناسب نیست"
 
 const val ADMIN_NATIONAL_CODE = "6160069306"
 const val BACKEND_BASE_URL = "https://scan-answer-api.alikhan6076.workers.dev"

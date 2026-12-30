@@ -438,135 +438,209 @@ private fun ScanAnswerApp() {
         }
     }
 
-    fun attemptAsk(token: String, text: String, imageUri: Uri? = null) {
-        scope.launch {
-            val waitSeconds = sanitizeTimeoutSeconds(
-                session?.timeoutSeconds ?: DEFAULT_TIMEOUT_SECONDS
-            )
-            sending = true
-            timeoutPrompt = null
-            errorText = null
-            val hasText = text.isNotBlank()
-            busyInfo = BusyInfo(
-                message = if (imageUri != null) {
-                    "در حال آماده‌سازی تصویر برای ارسال…"
-                } else {
-                    "در حال ارسال سؤال و دریافت پاسخ از سرور…"
-                },
-                showTimer = imageUri == null,
-                timeoutSeconds = waitSeconds
-            )
-            try {
-                val result = if (imageUri != null) {
-                    val base64 = withContext(Dispatchers.IO) {
-                        encodeImageBase64ForUpload(context, imageUri)
+    suspend fun performAsk(token: String, text: String, imageUri: Uri?) {
+        if (authToken != token) return
+        val waitSeconds = sanitizeTimeoutSeconds(
+            session?.timeoutSeconds ?: DEFAULT_TIMEOUT_SECONDS
+        )
+        sending = true
+        timeoutPrompt = null
+        errorText = null
+        val isAdminUser = session?.isAdmin == true
+        val hasText = text.isNotBlank()
+        busyInfo = BusyInfo(
+            message = if (imageUri != null) {
+                "در حال آماده‌سازی تصویر برای ارسال…"
+            } else {
+                "در حال ارسال سؤال و دریافت پاسخ از سرور…"
+            },
+            showTimer = imageUri == null,
+            timeoutSeconds = waitSeconds
+        )
+        try {
+            val result = if (imageUri != null) {
+                val base64 = withContext(Dispatchers.IO) {
+                    encodeImageBase64ForUpload(context, imageUri)
+                }
+                val imageBytes = base64ByteSize(base64)
+                busyInfo = BusyInfo(
+                    message = "در حال آپلود تصویر سؤال…",
+                    showTimer = false,
+                    uploading = true,
+                    uploadTotalBytes = imageBytes,
+                    uploadSentBytes = 0L,
+                    timeoutSeconds = waitSeconds
+                )
+                val onProgress: (Long, Long) -> Unit = { sentBody, totalBody ->
+                    val mapped = when {
+                        totalBody <= 0L -> 0L
+                        sentBody >= totalBody -> imageBytes
+                        else -> (imageBytes * sentBody / totalBody).coerceIn(0L, imageBytes)
                     }
-                    val imageBytes = base64ByteSize(base64)
-                    busyInfo = BusyInfo(
-                        message = "در حال آپلود تصویر سؤال…",
-                        showTimer = false,
-                        uploading = true,
-                        uploadTotalBytes = imageBytes,
-                        uploadSentBytes = 0L,
-                        timeoutSeconds = waitSeconds
+                    mainHandler.post {
+                        if (authToken == token && sending) {
+                            busyInfo = BusyInfo(
+                                message = "در حال آپلود تصویر سؤال…",
+                                showTimer = false,
+                                uploading = true,
+                                uploadTotalBytes = imageBytes,
+                                uploadSentBytes = mapped,
+                                timeoutSeconds = waitSeconds
+                            )
+                        }
+                    }
+                }
+                val onComplete: () -> Unit = {
+                    mainHandler.post {
+                        if (authToken == token && sending) {
+                            // Upload is finished; only now start the response wait timer.
+                            busyInfo = BusyInfo(
+                                message = "در حال دریافت پاسخ از سرور…",
+                                showTimer = true,
+                                timeoutSeconds = waitSeconds
+                            )
+                        }
+                    }
+                }
+                if (hasText) {
+                    BackendApi.askBoth(
+                        token,
+                        text,
+                        base64,
+                        timeoutSeconds = waitSeconds,
+                        onUploadProgress = onProgress,
+                        onUploadComplete = onComplete
                     )
-                    val onProgress: (Long, Long) -> Unit = { sentBody, totalBody ->
-                        val mapped = when {
-                            totalBody <= 0L -> 0L
-                            sentBody >= totalBody -> imageBytes
-                            else -> (imageBytes * sentBody / totalBody).coerceIn(0L, imageBytes)
-                        }
-                        mainHandler.post {
-                            if (authToken == token && sending) {
-                                busyInfo = BusyInfo(
-                                    message = "در حال آپلود تصویر سؤال…",
-                                    showTimer = false,
-                                    uploading = true,
-                                    uploadTotalBytes = imageBytes,
-                                    uploadSentBytes = mapped,
-                                    timeoutSeconds = waitSeconds
-                                )
-                            }
-                        }
-                    }
-                    val onComplete: () -> Unit = {
-                        mainHandler.post {
-                            if (authToken == token && sending) {
-                                // Upload is finished; only now start the response wait timer.
-                                busyInfo = BusyInfo(
-                                    message = "در حال دریافت پاسخ از سرور…",
-                                    showTimer = true,
-                                    timeoutSeconds = waitSeconds
-                                )
-                            }
-                        }
-                    }
-                    if (hasText) {
-                        BackendApi.askBoth(
-                            token,
-                            text,
-                            base64,
-                            timeoutSeconds = waitSeconds,
-                            onUploadProgress = onProgress,
-                            onUploadComplete = onComplete
-                        )
-                    } else {
-                        BackendApi.askImage(
-                            token,
-                            base64,
-                            timeoutSeconds = waitSeconds,
-                            onUploadProgress = onProgress,
-                            onUploadComplete = onComplete
-                        )
-                    }
                 } else {
-                    BackendApi.ask(token, text, timeoutSeconds = waitSeconds)
+                    BackendApi.askImage(
+                        token,
+                        base64,
+                        timeoutSeconds = waitSeconds,
+                        onUploadProgress = onProgress,
+                        onUploadComplete = onComplete
+                    )
                 }
-                if (authToken == token) {
-                    answer = result.answer
-                    currentQuestion = text.trim().ifBlank {
-                        if (imageUri != null) "سؤال تصویری (بدون متن)" else "سؤال بدون متن"
-                    }
-                    session?.let { existing ->
-                        val updated = existing.copy(quotaRemaining = result.quotaRemaining)
-                        session = updated
-                        saveAuth(token, updated)
+            } else {
+                BackendApi.ask(token, text, timeoutSeconds = waitSeconds)
+            }
+            if (authToken == token) {
+                answer = result.answer
+                currentQuestion = text.trim().ifBlank {
+                    if (imageUri != null) "سؤال تصویری (بدون متن)" else "سؤال بدون متن"
+                }
+                session?.let { existing ->
+                    val updated = existing.copy(quotaRemaining = result.quotaRemaining)
+                    session = updated
+                    saveAuth(token, updated)
+                }
+            }
+        } catch (e: ApiException) {
+            when {
+                e.statusCode == 401 -> {
+                    if (authToken == token) {
+                        endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
                     }
                 }
-            } catch (e: ApiException) {
+                e.statusCode == 408 || e.statusCode == 504 -> {
+                    val timeoutMessage = if (isAdminUser) {
+                        e.message ?: LOW_INTERNET_MESSAGE
+                    } else {
+                        LOW_INTERNET_MESSAGE
+                    }
+                    errorText = timeoutMessage
+                    timeoutPrompt = TimeoutPrompt(
+                        message = timeoutMessage,
+                        retry = {
+                            val latestToken = authToken
+                            if (latestToken != null) {
+                                timeoutPrompt = null
+                                scope.launch { performAsk(latestToken, text, imageUri) }
+                            }
+                        }
+                    )
+                }
+                e.statusCode == 403 && session?.isAdmin != true -> {
+                    if (authToken == token) {
+                        session?.let { existing ->
+                            val updated = existing.copy(quotaRemaining = 0)
+                            session = updated
+                            saveAuth(token, updated)
+                        }
+                    }
+                    errorText = e.message ?: "سهمیه شما تمام شده است."
+                }
+                else -> {
+                    errorText = if (isAdminUser) {
+                        e.message ?: "ارسال ناموفق بود."
+                    } else {
+                        LOW_INTERNET_MESSAGE
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            errorText = if (isAdminUser) {
+                e.message ?: "ارسال ناموفق بود."
+            } else {
+                LOW_INTERNET_MESSAGE
+            }
+        } finally {
+            sending = false
+            busyInfo = null
+        }
+    }
+
+    fun sendCropped(uri: Uri) {
+        if (sending) return
+        val token = authToken
+        if (token == null) {
+            endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
+            return
+        }
+        val mode = sanitizeInputMode(session?.inputMode)
+        if (mode == "vision") {
+            scope.launch { performAsk(token, "", uri) }
+            return
+        }
+        sending = true
+        timeoutPrompt = null
+        errorText = null
+        busyInfo = BusyInfo(
+            message = "در حال خواندن متن سؤال روی گوشی…",
+            showTimer = false
+        )
+        scope.launch {
+            var handedOff = false
+            try {
+                if (authToken != token) return@launch
+                val ocrText = try {
+                    runLocalOcr(uri).text.trim()
+                } catch (_: Exception) {
+                    null
+                }
+                if (authToken != token) return@launch
                 when {
-                    e.statusCode == 401 -> {
-                        if (authToken == token) {
-                            endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
-                        }
+                    mode == "both" -> {
+                        // Combined mode always sends the cropped image; if local OCR
+                        // fails or is empty, the image is still sent on its own.
+                        handedOff = true
+                        performAsk(token, ocrText.orEmpty(), uri)
                     }
-                    e.statusCode == 408 || e.statusCode == 504 -> {
-                        errorText = LOW_INTERNET_MESSAGE
-                        timeoutPrompt = TimeoutPrompt(
-                            retry = {
-                                authToken?.let { latestToken ->
-                                    attemptAsk(latestToken, text, imageUri)
-                                }
-                            }
-                        )
+                    ocrText == null -> {
+                        errorText = "خواندن متن سؤال روی گوشی ناموفق بود؛ دوباره تلاش کنید."
                     }
-                    e.statusCode == 403 && session?.isAdmin != true -> {
-                        if (authToken == token) {
-                            session?.let { existing ->
-                                val updated = existing.copy(quotaRemaining = 0)
-                                session = updated
-                                saveAuth(token, updated)
-                            }
-                        }
-                        errorText = e.message ?: "سهمیه شما تمام شده است."
+                    ocrText.isBlank() -> {
+                        errorText = "متنی از تصویر خوانده نشد؛ لطفاً عکس واضح‌تری بگیرید."
                     }
-                    else -> errorText = e.message ?: "ارسال ناموفق بود."
+                    else -> {
+                        handedOff = true
+                        performAsk(token, ocrText, null)
+                    }
                 }
-            } catch (e: Exception) {
-                errorText = e.message ?: "ارسال ناموفق بود."
             } finally {
-                sending = false
-                busyInfo = null
+                if (!handedOff) {
+                    sending = false
+                    busyInfo = null
+                }
             }
         }
     }
@@ -692,6 +766,7 @@ private fun ScanAnswerApp() {
             Screen.Camera -> CameraScreen(
                 hasPreviousAnswer = previousQa != null,
                 onViewPrevious = { showPreviousAnswer = true },
+                allowGallery = session?.isAdmin == true,
                 onCaptured = { uri ->
                     capturedUri = uri
                     screen = Screen.Crop
@@ -716,6 +791,7 @@ private fun ScanAnswerApp() {
                             currentQuestion = ""
                             errorText = null
                             screen = Screen.Preview
+                            sendCropped(croppedUri)
                         },
                         onRetake = {
                             answer = null
@@ -736,16 +812,13 @@ private fun ScanAnswerApp() {
                         screen = Screen.Login
                     } else {
                         PreviewScreen(
-                            uri = uri,
                             errorText = errorText,
                             answer = answer,
                             sending = sending,
                             quotaRemaining = current.quotaRemaining,
                             isAdmin = current.isAdmin,
-                            inputMode = current.inputMode,
                             hasPreviousAnswer = previousQa != null,
                             onViewPrevious = { showPreviousAnswer = true },
-                            onOcr = { runLocalOcr(it) },
                             onRescan = {
                                 if (!sending) {
                                     answer = null
@@ -760,27 +833,6 @@ private fun ScanAnswerApp() {
                                     currentQuestion = ""
                                     errorText = null
                                     screen = Screen.Home
-                                }
-                            },
-                            onSend = { ocrText ->
-                                if (!sending) {
-                                    val token = authToken
-                                    if (token == null) {
-                                        endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
-                                    } else {
-                                        val sendImage = session?.inputMode == "both"
-                                        attemptAsk(token, ocrText, imageUri = if (sendImage) uri else null)
-                                    }
-                                }
-                            },
-                            onSendImage = {
-                                if (!sending && session?.inputMode == "vision") {
-                                    val token = authToken
-                                    if (token == null) {
-                                        endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
-                                    } else {
-                                        attemptAsk(token, text = "", imageUri = uri)
-                                    }
                                 }
                             },
                             onNextQuestion = {
@@ -1826,72 +1878,26 @@ private fun RoyalHome(
 
 @Composable
 private fun PreviewScreen(
-    uri: Uri,
     errorText: String?,
     answer: String?,
     sending: Boolean,
     quotaRemaining: Int,
     isAdmin: Boolean,
-    inputMode: String,
     hasPreviousAnswer: Boolean,
     onViewPrevious: () -> Unit,
-    onOcr: suspend (Uri) -> KetabOcr.OcrResult,
     onRescan: () -> Unit,
     onCancel: () -> Unit,
-    onSend: (String) -> Unit,
-    onSendImage: () -> Unit,
     onNextQuestion: () -> Unit
 ) {
-    val isVision = inputMode == "vision"
-    var displayRotation by remember(uri) { mutableStateOf(0f) }
-    val rawBitmap = rememberBitmap(uri)
-    val bitmap = remember(rawBitmap, displayRotation) {
-        rawBitmap?.let { image ->
-            val corrected = autocontrastBitmap(image.asAndroidBitmap())
-            val rotated = if (displayRotation == 0f) corrected
-            else rotateBitmap(corrected, displayRotation)
-            rotated.asImageBitmap()
-        }
-    }
-    val previewContext = LocalContext.current
-    val previewPrefs = remember {
-        previewContext.applicationContext.getSharedPreferences("scan_answer_prefs", Context.MODE_PRIVATE)
-    }
-    val draftKey = remember(uri) { "ocr_draft_" + uri.hashCode() }
-    var ocrText by remember(uri) { mutableStateOf<String?>(null) }
-    var editableText by remember(uri) { mutableStateOf("") }
-    var ocrDone by remember(uri) { mutableStateOf(false) }
-    var ocrError by remember(uri) { mutableStateOf<String?>(null) }
-    var visionAutoStarted by remember(uri, isVision) { mutableStateOf(false) }
-    var entered by remember(uri) { mutableStateOf(false) }
-
-    LaunchedEffect(uri, isVision) {
-        entered = true
-        if (isVision) {
-            if (!visionAutoStarted) {
-                visionAutoStarted = true
-                onSendImage()
-            }
-            return@LaunchedEffect
-        }
-        try {
-            val result = onOcr(uri)
-            ocrText = result.text
-            val savedDraft = previewPrefs.getString(draftKey, null)
-            editableText = if (!savedDraft.isNullOrEmpty()) savedDraft else result.text
-            displayRotation = result.rotationDegrees
-        } catch (e: Exception) {
-            ocrError = "خواندن متن روی گوشی ناموفق بود: ${e.message ?: "خطای نامشخص"}"
-        } finally {
-            ocrDone = true
-        }
-    }
-
     val theme = LocalAppTheme.current
+    val previewContext = LocalContext.current
+    var entered by remember { mutableStateOf(false) }
     val hasAnswer = answer != null
     val bouncyEnter = fadeIn(tween(200)) +
         scaleIn(initialScale = 0.82f, animationSpec = BouncySpring) +
         slideInVertically(animationSpec = BouncySlideSpring) { it / 4 }
+
+    LaunchedEffect(Unit) { entered = true }
 
     Column(
         modifier = Modifier
@@ -1899,7 +1905,7 @@ private fun PreviewScreen(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = if (theme.style == AppDesign.Minimal) 18.dp else 24.dp, vertical = 22.dp)
     ) {
-        // 1) Newest item at the top: actions before sending, answer + next button after.
+        // Answer or a compact error state; no image or OCR previews are shown.
         AnimatedVisibility(visible = entered, enter = bouncyEnter) {
             AnimatedContent(
                 targetState = hasAnswer,
@@ -1914,38 +1920,22 @@ private fun PreviewScreen(
                             slideOutVertically(animationSpec = BouncySlideSpring) { -it / 3 }
                     ).using(SizeTransform(clip = false))
                 },
-                label = "actions_to_answer"
+                label = "answer_state"
             ) { showingAnswer ->
                 if (!showingAnswer) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        ThemedPrimaryButton(
-                            theme = theme,
-                            text = if (sending) "در حال ارسال…" else "ارسال سؤال",
-                            enabled = !sending && (
-                                if (isVision) visionAutoStarted
-                                else ocrDone && editableText.isNotBlank()
-                                ),
-                            icon = { Icon(Icons.Filled.Send, null, tint = theme.buttonTextColor) }
-                        ) {
-                            if (isVision) onSendImage() else onSend(editableText)
-                        }
-                        Spacer(Modifier.height(12.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            ThemedOutlinedButton(
+                    if (!sending) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            ThemedPrimaryButton(
                                 theme = theme,
-                                text = "اسکن مجدد",
-                                modifier = Modifier.weight(1f),
-                                enabled = !sending,
-                                icon = { Icon(Icons.Filled.Refresh, contentDescription = null, tint = theme.ink) }
+                                text = "عکس دوباره",
+                                modifier = Modifier.fillMaxWidth(),
+                                icon = { Icon(Icons.Filled.Refresh, contentDescription = null, tint = theme.buttonTextColor) }
                             ) { onRescan() }
+                            Spacer(Modifier.height(12.dp))
                             ThemedOutlinedButton(
                                 theme = theme,
                                 text = "انصراف",
-                                modifier = Modifier.weight(1f),
-                                enabled = !sending,
+                                modifier = Modifier.fillMaxWidth(),
                                 icon = { Icon(Icons.Filled.Close, contentDescription = null, tint = theme.ink) }
                             ) { onCancel() }
                         }
@@ -2020,120 +2010,6 @@ private fun PreviewScreen(
                 color = theme.danger,
                 fontWeight = FontWeight.SemiBold
             )
-        }
-
-        // 2) Extracted text above the image preview (OCR and combined modes).
-        if (!isVision) {
-            Spacer(Modifier.height(18.dp))
-            AnimatedVisibility(visible = entered, enter = bouncyEnter) {
-                ThemedCard(theme = theme, modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(20.dp)) {
-                        Text(
-                            "متن استخراج شده از تصویر",
-                            fontWeight = FontWeight.ExtraBold,
-                            color = theme.ink,
-                            fontSize = 18.sp
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            "اگر متن استخراج شده با متن سوال یکسان نیست، متن رو ویرایش کنید",
-                            color = theme.danger,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.sp,
-                            lineHeight = 20.sp
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        when {
-                            !ocrDone -> Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                CircularProgressIndicator(
-                                    color = theme.primary,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                                Text("در حال خواندن متن روی گوشی…", color = theme.muted)
-                            }
-                            else -> {
-                                if (ocrError != null) {
-                                    Text(
-                                        ocrError ?: "",
-                                        color = theme.danger,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Spacer(Modifier.height(10.dp))
-                                }
-                                ThemedTextField(
-                                    theme = theme,
-                                    value = editableText,
-                                    onValueChange = {
-                                        editableText = it
-                                        previewPrefs.edit().putString(draftKey, it).apply()
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    enabled = !sending,
-                                    placeholder = {
-                                        Text(
-                                            "متنی پیدا نشد؛ می‌توانید متن سوال را تایپ کنید.",
-                                            color = theme.muted
-                                        )
-                                    },
-                                    textStyle = TextStyle(
-                                        color = theme.ink,
-                                        fontSize = 17.sp,
-                                        lineHeight = 30.sp
-                                    ),
-                                    minLines = 4,
-                                    maxLines = 12
-                                )
-                                if (ocrText != null && editableText != ocrText) {
-                                    TextButton(
-                                        onClick = {
-                                            editableText = ocrText.orEmpty()
-                                            previewPrefs.edit().putString(draftKey, editableText).apply()
-                                        },
-                                        enabled = !sending
-                                    ) {
-                                        Text(
-                                            "بازگردانی به متن اصلی OCR",
-                                            color = theme.primary,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3) Image preview at the very bottom.
-        Spacer(Modifier.height(18.dp))
-        AnimatedVisibility(visible = entered, enter = bouncyEnter) {
-            ThemedCard(theme = theme, modifier = Modifier.fillMaxWidth()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 300.dp, max = 560.dp)
-                        .padding(14.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (bitmap != null) {
-                        Image(
-                            bitmap = bitmap,
-                            contentDescription = "سند اسکن‌شده",
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(if (theme.style == AppDesign.Minimal) 6.dp else 16.dp)),
-                            contentScale = ContentScale.FillWidth
-                        )
-                    } else {
-                        CircularProgressIndicator(color = theme.primary)
-                    }
-                }
-            }
         }
     }
 }

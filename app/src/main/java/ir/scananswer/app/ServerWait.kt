@@ -269,19 +269,24 @@ fun TimeoutWarningDialog(
         },
         title = {
             Text(
-                "کیفیت اینترنت پایین است",
+                if (prompt.message == LOW_INTERNET_MESSAGE) LOW_INTERNET_MESSAGE
+                else "کیفیت اینترنت پایین است",
                 fontWeight = FontWeight.ExtraBold,
                 color = theme.ink,
                 textAlign = TextAlign.Center
             )
         },
-        text = {
-            Text(
-                prompt.message,
-                color = theme.muted,
-                textAlign = TextAlign.Center,
-                lineHeight = 24.sp
-            )
+        text = if (prompt.message == LOW_INTERNET_MESSAGE) {
+            null
+        } else {
+            {
+                Text(
+                    prompt.message,
+                    color = theme.muted,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 24.sp
+                )
+            }
         },
         confirmButton = {
             TextButton(
