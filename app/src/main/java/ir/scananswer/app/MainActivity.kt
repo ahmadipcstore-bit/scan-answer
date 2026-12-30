@@ -448,11 +448,12 @@ private fun ScanAnswerApp() {
             errorText = null
             val hasText = text.isNotBlank()
             busyInfo = BusyInfo(
-                message = when {
-                    imageUri != null && hasText -> "در حال ارسال تصویر و متن سؤال برای دریافت پاسخ…"
-                    imageUri != null -> "در حال ارسال تصویر سؤال و دریافت پاسخ از سرور…"
-                    else -> "در حال ارسال سؤال و دریافت پاسخ از سرور…"
+                message = if (imageUri != null) {
+                    "در حال آماده‌سازی تصویر برای ارسال…"
+                } else {
+                    "در حال ارسال سؤال و دریافت پاسخ از سرور…"
                 },
+                showTimer = imageUri == null,
                 timeoutSeconds = waitSeconds
             )
             try {
@@ -460,10 +461,63 @@ private fun ScanAnswerApp() {
                     val base64 = withContext(Dispatchers.IO) {
                         encodeImageBase64ForUpload(context, imageUri)
                     }
+                    val imageBytes = base64ByteSize(base64)
+                    busyInfo = BusyInfo(
+                        message = "در حال آپلود تصویر سؤال…",
+                        showTimer = false,
+                        uploading = true,
+                        uploadTotalBytes = imageBytes,
+                        uploadSentBytes = 0L,
+                        timeoutSeconds = waitSeconds
+                    )
+                    val onProgress: (Long, Long) -> Unit = { sentBody, totalBody ->
+                        val mapped = when {
+                            totalBody <= 0L -> 0L
+                            sentBody >= totalBody -> imageBytes
+                            else -> (imageBytes * sentBody / totalBody).coerceIn(0L, imageBytes)
+                        }
+                        mainHandler.post {
+                            if (authToken == token && sending) {
+                                busyInfo = BusyInfo(
+                                    message = "در حال آپلود تصویر سؤال…",
+                                    showTimer = false,
+                                    uploading = true,
+                                    uploadTotalBytes = imageBytes,
+                                    uploadSentBytes = mapped,
+                                    timeoutSeconds = waitSeconds
+                                )
+                            }
+                        }
+                    }
+                    val onComplete: () -> Unit = {
+                        mainHandler.post {
+                            if (authToken == token && sending) {
+                                // Upload is finished; only now start the response wait timer.
+                                busyInfo = BusyInfo(
+                                    message = "در حال دریافت پاسخ از سرور…",
+                                    showTimer = true,
+                                    timeoutSeconds = waitSeconds
+                                )
+                            }
+                        }
+                    }
                     if (hasText) {
-                        BackendApi.askBoth(token, text, base64, timeoutSeconds = waitSeconds)
+                        BackendApi.askBoth(
+                            token,
+                            text,
+                            base64,
+                            timeoutSeconds = waitSeconds,
+                            onUploadProgress = onProgress,
+                            onUploadComplete = onComplete
+                        )
                     } else {
-                        BackendApi.askImage(token, base64, timeoutSeconds = waitSeconds)
+                        BackendApi.askImage(
+                            token,
+                            base64,
+                            timeoutSeconds = waitSeconds,
+                            onUploadProgress = onProgress,
+                            onUploadComplete = onComplete
+                        )
                     }
                 } else {
                     BackendApi.ask(token, text, timeoutSeconds = waitSeconds)

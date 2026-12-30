@@ -6,12 +6,14 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Dispatcher
 import okhttp3.Dns
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -27,6 +29,7 @@ const val DEFAULT_TIMEOUT_SECONDS = 30
 const val MIN_TIMEOUT_SECONDS = 10
 const val MAX_TIMEOUT_SECONDS = 120
 const val SERVER_TIMEOUT_SECONDS = DEFAULT_TIMEOUT_SECONDS
+private const val UPLOAD_TIMEOUT_MS = 180_000L
 const val LOW_INTERNET_MESSAGE =
     "کیفیت اینترنت شما پایین است. لطفاً اتصال خود را بررسی کرده و دوباره تلاش کنید."
 
@@ -131,6 +134,43 @@ data class ConcurrencyAskResult(
 
 class ApiException(message: String, val statusCode: Int = 0) : Exception(message)
 
+/** Request body that reports real upload progress while writing bytes to the socket. */
+private class UploadProgressRequestBody(
+    private val bytes: ByteArray,
+    private val mediaType: MediaType,
+    private val onProgress: ((sent: Long, total: Long) -> Unit)?,
+    private val onComplete: (() -> Unit)?
+) : RequestBody() {
+    override fun contentType(): MediaType = mediaType
+    override fun contentLength(): Long = bytes.size.toLong()
+
+    override fun writeTo(sink: BufferedSink) {
+        val total = bytes.size.toLong()
+        fun report(sent: Long) {
+            onProgress?.let { callback -> runCatching { callback(sent, total) } }
+        }
+        report(0L)
+        var sent = 0L
+        var lastReported = 0L
+        val chunk = 8 * 1024
+        val reportStep = maxOf(chunk.toLong(), total / 100L)
+        while (sent < total) {
+            val count = minOf(chunk.toLong(), total - sent).toInt()
+            sink.write(bytes, sent.toInt(), count)
+            sent += count
+            if (sent - lastReported >= reportStep || sent >= total) {
+                report(sent)
+                lastReported = sent
+            }
+        }
+        // Flush before signalling completion so the wait timer starts only
+        // after all bytes have actually been handed to the network socket.
+        sink.flush()
+        report(total)
+        onComplete?.let { callback -> runCatching { callback() } }
+    }
+}
+
 /**
  * Client for the Cloudflare Worker backend. All user data, quotas and AI model
  * credentials live on the server; the device only keeps the short session token.
@@ -183,9 +223,11 @@ object BackendApi {
     private fun clientFor(timeoutSeconds: Int): OkHttpClient {
         val seconds = sanitizeTimeoutSeconds(timeoutSeconds)
         return clientCache.getOrPut(seconds) {
+            // The overall request timeout is enforced per call in request().
+            // Upload requests get a separate upload budget so the response
+            // wait timer starts only after the image has been uploaded.
             baseClient.newBuilder()
                 .readTimeout(seconds + 6L, TimeUnit.SECONDS)
-                .callTimeout(seconds + 6L, TimeUnit.SECONDS)
                 .build()
         }
     }
@@ -243,7 +285,9 @@ object BackendApi {
         token: String,
         imageBase64: String,
         imageMime: String = "image/jpeg",
-        timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
+        timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS,
+        onUploadProgress: ((sentBodyBytes: Long, totalBodyBytes: Long) -> Unit)? = null,
+        onUploadComplete: (() -> Unit)? = null
     ): AskResult {
         val data = request(
             "POST",
@@ -252,7 +296,9 @@ object BackendApi {
             body = JSONObject()
                 .put("imageBase64", imageBase64)
                 .put("imageMime", imageMime),
-            timeoutSeconds = timeoutSeconds
+            timeoutSeconds = timeoutSeconds,
+            onUploadProgress = onUploadProgress,
+            onUploadComplete = onUploadComplete
         )
         return parseAskResult(data)
     }
@@ -262,7 +308,9 @@ object BackendApi {
         text: String,
         imageBase64: String,
         imageMime: String = "image/jpeg",
-        timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
+        timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS,
+        onUploadProgress: ((sentBodyBytes: Long, totalBodyBytes: Long) -> Unit)? = null,
+        onUploadComplete: (() -> Unit)? = null
     ): AskResult {
         val data = request(
             "POST",
@@ -272,7 +320,9 @@ object BackendApi {
                 .put("text", text)
                 .put("imageBase64", imageBase64)
                 .put("imageMime", imageMime),
-            timeoutSeconds = timeoutSeconds
+            timeoutSeconds = timeoutSeconds,
+            onUploadProgress = onUploadProgress,
+            onUploadComplete = onUploadComplete
         )
         return parseAskResult(data)
     }
@@ -582,7 +632,9 @@ object BackendApi {
         path: String,
         token: String? = null,
         body: JSONObject? = null,
-        timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
+        timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS,
+        onUploadProgress: ((sent: Long, total: Long) -> Unit)? = null,
+        onUploadComplete: (() -> Unit)? = null
     ): JSONObject {
         val builder = Request.Builder()
             .url(BACKEND_BASE_URL + path)
@@ -590,7 +642,11 @@ object BackendApi {
         if (!token.isNullOrBlank()) {
             builder.header("Authorization", "Bearer $token")
         }
+        val hasUpload = onUploadProgress != null || onUploadComplete != null
+        val bodyBytes = if (body != null) body.toString().toByteArray(Charsets.UTF_8) else null
         val requestBody: RequestBody? = when {
+            bodyBytes != null && hasUpload ->
+                UploadProgressRequestBody(bodyBytes, jsonType, onUploadProgress, onUploadComplete)
             body != null -> body.toString().toRequestBody(jsonType)
             method == "POST" || method == "PUT" -> ByteArray(0).toRequestBody(jsonType)
             else -> null
@@ -599,9 +655,16 @@ object BackendApi {
         val request = builder.build()
 
         // Every backend call is bounded by the admin-configured wait time.
-        // Cancelling the OkHttp call on timeout also stops the socket wait.
+        // Upload requests get a separate upload allowance so slow uploads do
+        // not consume the response wait timer; the response wait itself still
+        // starts only after the upload completes.
         val safeTimeout = sanitizeTimeoutSeconds(timeoutSeconds)
-        val result = withTimeoutOrNull((safeTimeout + 2L) * 1000L) {
+        val callTimeoutMs = if (hasUpload) {
+            UPLOAD_TIMEOUT_MS + (safeTimeout + 6L) * 1000L
+        } else {
+            (safeTimeout + 2L) * 1000L
+        }
+        val result = withTimeoutOrNull(callTimeoutMs) {
             suspendCancellableCoroutine<JSONObject> { continuation ->
                 val call = clientFor(safeTimeout).newCall(request)
                 continuation.invokeOnCancellation { runCatching { call.cancel() } }

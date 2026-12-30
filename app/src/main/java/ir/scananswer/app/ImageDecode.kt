@@ -71,6 +71,13 @@ fun decodeOrientedBitmap(context: Context, uri: Uri, maxDimension: Int): Bitmap?
     }
 }
 
+/** Exact decoded byte count of a base64 image payload (without padding). */
+fun base64ByteSize(base64: String): Long {
+    if (base64.isEmpty()) return 0L
+    val padding = base64.takeLast(2).count { it == '=' }
+    return (base64.length * 3L / 4L - padding).coerceAtLeast(0L)
+}
+
 fun rotateBitmap(bitmap: Bitmap, degrees: Float): Bitmap {
     if (degrees == 0f) return bitmap
     val matrix = Matrix().apply { postRotate(degrees) }

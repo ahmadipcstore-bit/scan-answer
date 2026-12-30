@@ -39,13 +39,40 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import java.util.Locale
+import kotlin.math.roundToInt
 
 data class BusyInfo(
     val message: String,
     val startedAt: Long = android.os.SystemClock.elapsedRealtime(),
     val showTimer: Boolean = true,
-    val timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
+    val timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS,
+    val uploading: Boolean = false,
+    val uploadTotalBytes: Long = 0L,
+    val uploadSentBytes: Long = 0L
 )
+
+/** Human-readable exact byte size with Persian digits. */
+fun formatByteSize(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    return when {
+        safe < 1024L -> "${toPersianDigits(safe.toString())} بایت"
+        safe < 1024L * 1024L -> {
+            val kb = safe / 1024.0
+            val text = if (kb >= 100.0) {
+                String.format(Locale.US, "%.0f", kb)
+            } else {
+                String.format(Locale.US, "%.1f", kb)
+            }
+            toPersianDigits(text).replace('.', '٫') + " کیلوبایت"
+        }
+        else -> {
+            val mb = safe / (1024.0 * 1024.0)
+            val text = String.format(Locale.US, "%.2f", mb)
+            toPersianDigits(text).replace('.', '٫') + " مگابایت"
+        }
+    }
+}
 
 data class TimeoutPrompt(
     val message: String = LOW_INTERNET_MESSAGE,
@@ -147,7 +174,50 @@ fun ServerBusyOverlay(info: BusyInfo?) {
                     textAlign = TextAlign.Center,
                     lineHeight = 24.sp
                 )
-                if (info.showTimer) {
+                if (info.uploading) {
+                    val total = info.uploadTotalBytes.coerceAtLeast(0L)
+                    val sent = info.uploadSentBytes.coerceIn(0L, total)
+                    val fraction = if (total > 0L) sent.toFloat() / total.toFloat() else 0f
+                    val percent = (fraction * 100f).roundToInt().coerceIn(0, 100)
+                    LinearProgressIndicator(
+                        progress = { fraction.coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(10.dp)
+                            .clip(RoundedCornerShape(99.dp)),
+                        color = theme.primary,
+                        trackColor = theme.cardAlt
+                    )
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "حجم تصویر: ${formatByteSize(total)}",
+                                color = theme.ink,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "درصد آپلود: ${toPersianDigits(percent.toString())}٪",
+                                color = theme.primary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                        Text(
+                            "آپلود شده: ${formatByteSize(sent)} از ${formatByteSize(total)}",
+                            color = theme.muted,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                } else if (info.showTimer) {
                     LinearProgressIndicator(
                         progress = { (seconds.toFloat() / limit).coerceIn(0f, 1f) },
                         modifier = Modifier
