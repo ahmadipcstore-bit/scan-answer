@@ -777,6 +777,48 @@ object DocumentScan {
     }
 
     /**
+     * When a portrait exam-screen photo was captured sideways, [detect] still
+     * finds the screen outline but [detectQuestionQuad] cannot read the rotated
+     * in-screen anchors. Tries 90/180/270 degree clockwise rotations on a small
+     * copy and returns the rotation that makes question detection succeed.
+     */
+    fun detectQuestionRotation(bitmap: Bitmap): Float? {
+        val longSide = max(bitmap.width, bitmap.height)
+        val scale = min(1f, 900f / longSide)
+        val sample = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                bitmap,
+                (bitmap.width * scale).roundToInt().coerceAtLeast(32),
+                (bitmap.height * scale).roundToInt().coerceAtLeast(32),
+                true
+            )
+        } else {
+            bitmap
+        }
+        try {
+            for (degrees in floatArrayOf(90f, 270f, 180f)) {
+                val matrix = Matrix().apply { postRotate(degrees) }
+                val rotated = try {
+                    Bitmap.createBitmap(sample, 0, 0, sample.width, sample.height, matrix, true)
+                } catch (e: Exception) {
+                    null
+                } ?: continue
+                val found = try {
+                    detectQuestionQuad(rotated) != null
+                } catch (e: Exception) {
+                    false
+                } finally {
+                    rotated.recycle()
+                }
+                if (found) return degrees
+            }
+        } finally {
+            if (sample !== bitmap) sample.recycle()
+        }
+        return null
+    }
+
+    /**
      * Finds [left, top, right, bottom] (normalized 0..1) of the question block
      * inside an already-rectified phone screen, using the orange question
      * number badge (top anchor) and the green/red action button (bottom anchor).
@@ -826,12 +868,15 @@ object DocumentScan {
 
         // Top anchor: the orange-ringed question-number badge near the right
         // edge. Start at 0.62w so unrelated warm blobs in the middle of the
-        // screen do not win over the real badge.
+        // screen do not win over the real badge. Glare/reflection blobs are
+        // often wider and flatter than the near-square badge, so score by area
+        // weighted with aspect ratio instead of area alone.
         val circle = findLargestBlob(
             red, green, blue, w, h,
             (w * 0.62f).toInt(), (h * 0.06f).toInt(),
             (w * 0.985f).toInt(), (h * 0.55f).toInt(),
-            (n * 0.0004f).toInt().coerceAtLeast(30)
+            (n * 0.0004f).toInt().coerceAtLeast(30),
+            preferSquare = true
         ) { r, g, b ->
             r > 80f && g > 45f && (r - b) > 12f && (r - g) > 2f && (r - g) < 120f
         } ?: return null
@@ -913,6 +958,7 @@ object DocumentScan {
         rx1: Int,
         ry1: Int,
         minArea: Int,
+        preferSquare: Boolean = false,
         accept: (Float, Float, Float) -> Boolean
     ): Blob? {
         val x0 = rx0.coerceIn(0, w - 1)
@@ -923,6 +969,7 @@ object DocumentScan {
         val visited = BooleanArray(n)
         val stack = IntArray(n)
         var best: Blob? = null
+        var bestScore = -1f
         for (y in y0 until y1) {
             val row = y * w
             for (x in x0 until x1) {
@@ -974,7 +1021,18 @@ object DocumentScan {
                         }
                     }
                 }
-                if (area >= minArea && (best == null || area > best.area)) {
+                if (area < minArea) continue
+                val bw = maxX - minX + 1
+                val bh = maxY - minY + 1
+                val score = if (preferSquare) {
+                    val aspect = min(bw, bh).toFloat() / max(bw, bh).toFloat()
+                    if (aspect < 0.6f) continue
+                    area * aspect
+                } else {
+                    area.toFloat()
+                }
+                if (score > bestScore) {
+                    bestScore = score
                     best = Blob(area, minX, minY, maxX, maxY)
                 }
             }

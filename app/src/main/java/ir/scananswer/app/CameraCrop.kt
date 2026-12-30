@@ -370,6 +370,7 @@ fun CropScreen(
         mutableStateOf("در حال تشخیص لبه‌های سند…")
     }
     var confirming by remember(uri, rotation) { mutableStateOf(false) }
+    var autoRotationTried by remember(uri) { mutableStateOf(false) }
 
     // Auto-detect the question region inside a photographed exam screen first;
     // otherwise fall back to the document/page edges (or OCR text bounds).
@@ -388,6 +389,22 @@ fun CropScreen(
             statusNote = "محدودهٔ سؤال خودکار تشخیص داده شد؛ در صورت نیاز گوشه‌ها را بکشید."
             autoPlaced = true
             return@LaunchedEffect
+        }
+        // Sideways photos: try to find the question anchors after rotating a
+        // small copy, then let the normal pass run on the upright bitmap.
+        if (!autoRotationTried) {
+            autoRotationTried = true
+            val rotationFix = withContext(Dispatchers.Default) {
+                try {
+                    DocumentScan.detectQuestionRotation(current)
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            if (rotationFix != null) {
+                rotation = (rotation + rotationFix) % 360f
+                return@LaunchedEffect
+            }
         }
         val detected = withContext(Dispatchers.Default) {
             try {

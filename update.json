@@ -1,7 +1,7 @@
 {
-  "versionCode": 29,
-  "versionName": "0.22.0",
-  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.22.0/ScanAnswer-v0.22.0-release.apk",
-  "sha256": "302c9e0a52e37ce5cbeface0197ecfd1632cdfe78b483006fceb57dc99b47722",
-  "notes": "نسخهٔ ۰.۲۲.۰ — نمایش حجم دقیق تصویر، مقدار آپلودشده و درصد آپلود هنگام ارسال تصویر، و شروع تایمر انتظار پاسخ فقط بعد از پایان آپلود و ارسال تصویر."
+  "versionCode": 30,
+  "versionName": "0.22.1",
+  "apkUrl": "https://github.com/ahmadipcstore-bit/scan-answer/releases/download/v0.22.1/ScanAnswer-v0.22.1-release.apk",
+  "sha256": "05495b1dc5a5d419c4b75632d6094771c58ac4bb9eebb0c35fecafc803fd311f",
+  "notes": "نسخهٔ ۰.۲۲.۱ — اصلاح تشخیص محدودهٔ سؤال در برابر بازتاب نور و چرخش خودکار عکس‌های افقی/کج پیش از برش."
 }
