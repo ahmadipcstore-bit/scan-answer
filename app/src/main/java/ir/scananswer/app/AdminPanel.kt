@@ -1,6 +1,7 @@
 package ir.scananswer.app
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
@@ -97,6 +98,16 @@ private data class ConcurrencyItem(
     val modelLabel: String = ""
 )
 
+private fun formatKilobytes(bytes: Long): String {
+    val kb = bytes / 1024.0
+    val text = if (kb >= 100.0) {
+        toPersianDigits(String.format(Locale.US, "%.0f", kb))
+    } else {
+        toPersianDigits(String.format(Locale.US, "%.1f", kb))
+    }
+    return "$text کیلوبایت"
+}
+
 private fun formatConcurrencyElapsed(ms: Long): String {
     val safe = ms.coerceAtLeast(0L)
     if (safe < 1000L) {
@@ -117,7 +128,13 @@ fun AdminPanelScreen(
     token: String,
     onAuthExpired: () -> Unit,
     onBack: () -> Unit,
-    onSettingsChanged: (themeId: String, inputMode: String, timeoutSeconds: Int) -> Unit,
+    onSettingsChanged: (
+        themeId: String,
+        inputMode: String,
+        timeoutSeconds: Int,
+        imageMaxKb: Int,
+        imageCompressPercent: Int
+    ) -> Unit,
     onOcr: suspend (Uri) -> KetabOcr.OcrResult
 ) {
     val scope = rememberCoroutineScope()
@@ -129,6 +146,19 @@ fun AdminPanelScreen(
     var inputMode by remember { mutableStateOf("ocr") }
     var themeId by remember { mutableStateOf("classic") }
     var timeoutSeconds by remember { mutableStateOf(DEFAULT_TIMEOUT_SECONDS) }
+    var imageMaxKb by remember { mutableStateOf(DEFAULT_IMAGE_MAX_KB) }
+    var imageCompressPercent by remember { mutableStateOf(DEFAULT_IMAGE_COMPRESS_PERCENT) }
+    var imageMaxKbInput by remember { mutableStateOf(DEFAULT_IMAGE_MAX_KB.toString()) }
+    var imageCompressPercentInput by remember { mutableStateOf(DEFAULT_IMAGE_COMPRESS_PERCENT.toString()) }
+    var imageSettingsMessage by remember { mutableStateOf<String?>(null) }
+    var compressionTestUri by remember { mutableStateOf<Uri?>(null) }
+    var compressionCameraOpen by remember { mutableStateOf(false) }
+    var compressionCropUri by remember { mutableStateOf<Uri?>(null) }
+    var compressionRunKey by remember { mutableStateOf(0) }
+    var compressionBusy by remember { mutableStateOf(false) }
+    var compressionResult by remember { mutableStateOf<ImageCompressionResult?>(null) }
+    var compressionError by remember { mutableStateOf<String?>(null) }
+    var compressionSavedMessage by remember { mutableStateOf<String?>(null) }
     var activeTab by remember { mutableStateOf(0) }
     var loadedOnce by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
@@ -168,6 +198,36 @@ fun AdminPanelScreen(
     ) { uris ->
         if (uris.isNotEmpty()) {
             concurrencyCropQueue = concurrencyCropQueue + uris
+        }
+    }
+    val compressionGalleryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            compressionResult = null
+            compressionError = null
+            compressionSavedMessage = null
+            compressionTestUri = null
+            compressionCropUri = uri
+        }
+    }
+    val compressionSaveLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("image/jpeg")
+    ) { uri ->
+        val result = compressionResult
+        if (uri != null && result != null) {
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { output ->
+                            output.write(result.bytes)
+                        } ?: throw IllegalStateException("مقصد ذخیره باز نشد.")
+                    }
+                    compressionSavedMessage = "فایل فشرده با موفقیت ذخیره شد."
+                } catch (e: Exception) {
+                    compressionSavedMessage = "ذخیره فشرده نشد: ${e.message ?: "خطای نامشخص"}"
+                }
+            }
         }
     }
 
@@ -215,7 +275,7 @@ fun AdminPanelScreen(
             inputMode = mode
             try {
                 BackendApi.adminSetInputMode(token, mode)
-                onSettingsChanged(themeId, mode, timeoutSeconds)
+                onSettingsChanged(themeId, mode, timeoutSeconds, imageMaxKb, imageCompressPercent)
             } catch (e: Exception) {
                 inputMode = previous
                 throw e
@@ -231,7 +291,7 @@ fun AdminPanelScreen(
         runAction {
             try {
                 BackendApi.adminSetTheme(token, target)
-                onSettingsChanged(target, inputMode, timeoutSeconds)
+                onSettingsChanged(target, inputMode, timeoutSeconds, imageMaxKb, imageCompressPercent)
             } catch (e: Exception) {
                 themeId = previous
                 throw e
@@ -247,11 +307,33 @@ fun AdminPanelScreen(
         runAction {
             try {
                 BackendApi.adminSetTimeoutSeconds(token, target)
-                onSettingsChanged(themeId, inputMode, target)
+                onSettingsChanged(themeId, inputMode, target, imageMaxKb, imageCompressPercent)
             } catch (e: Exception) {
                 timeoutSeconds = previous
                 throw e
             }
+        }
+    }
+
+    fun saveImageSettings() {
+        val kb = imageMaxKbInput.trim().toIntOrNull()
+        val percent = imageCompressPercentInput.trim().toIntOrNull()
+        if (kb == null || kb < MIN_IMAGE_MAX_KB || kb > MAX_IMAGE_MAX_KB) {
+            imageSettingsMessage = "حداکثر حجم تصویر باید بین ${MIN_IMAGE_MAX_KB} تا ${MAX_IMAGE_MAX_KB} کیلوبایت باشد."
+            return
+        }
+        if (percent == null || percent < MIN_IMAGE_COMPRESS_PERCENT || percent > MAX_IMAGE_COMPRESS_PERCENT) {
+            imageSettingsMessage = "درصد کاهش حجم باید بین ${MIN_IMAGE_COMPRESS_PERCENT} تا ${MAX_IMAGE_COMPRESS_PERCENT} باشد."
+            return
+        }
+        if (busyAction) return
+        imageSettingsMessage = null
+        runAction {
+            BackendApi.adminSetImageSettings(token, kb, percent)
+            imageMaxKb = kb
+            imageCompressPercent = percent
+            onSettingsChanged(themeId, inputMode, timeoutSeconds, kb, percent)
+            imageSettingsMessage = "تنظیمات فشرده‌سازی تصویر ذخیره شد."
         }
     }
 
@@ -362,7 +444,12 @@ fun AdminPanelScreen(
                             try {
                                 if (sendMode == "vision") {
                                     val base64 = withContext(Dispatchers.IO) {
-                                        encodeImageBase64ForUpload(context, item.uri)
+                                        encodeImageBase64ForUpload(
+                                            context,
+                                            item.uri,
+                                            imageMaxKb,
+                                            imageCompressPercent
+                                        )
                                     }
                                     val result = BackendApi.adminConcurrencyAsk(
                                         token = token,
@@ -396,7 +483,12 @@ fun AdminPanelScreen(
                                     }
                                     val imageBase64 = if (sendMode == "both") {
                                         withContext(Dispatchers.IO) {
-                                            encodeImageBase64ForUpload(context, item.uri)
+                                            encodeImageBase64ForUpload(
+                                                context,
+                                                item.uri,
+                                                imageMaxKb,
+                                                imageCompressPercent
+                                            )
                                         }
                                     } else ""
                                     val result = BackendApi.adminConcurrencyAsk(
@@ -460,6 +552,13 @@ fun AdminPanelScreen(
             concurrencyCropQueue = emptyList()
         }
     }
+    BackHandler(enabled = compressionCameraOpen || compressionCropUri != null) {
+        if (compressionCameraOpen) {
+            compressionCameraOpen = false
+        } else {
+            compressionCropUri = null
+        }
+    }
 
     LaunchedEffect(questionsReloadKey) {
         questionsLoading = true
@@ -472,6 +571,36 @@ fun AdminPanelScreen(
             screenError = e.message ?: "دریافت سؤال‌ها ناموفق بود."
         } finally {
             questionsLoading = false
+        }
+    }
+
+    LaunchedEffect(compressionRunKey) {
+        if (compressionRunKey == 0) return@LaunchedEffect
+        val uri = compressionTestUri ?: return@LaunchedEffect
+        val kb = imageMaxKbInput.trim().toIntOrNull()
+        val percent = imageCompressPercentInput.trim().toIntOrNull()
+        if (kb == null || kb < MIN_IMAGE_MAX_KB || kb > MAX_IMAGE_MAX_KB) {
+            compressionError = "حداکثر حجم تصویر باید بین ${MIN_IMAGE_MAX_KB} تا ${MAX_IMAGE_MAX_KB} کیلوبایت باشد."
+            compressionResult = null
+            return@LaunchedEffect
+        }
+        if (percent == null || percent < MIN_IMAGE_COMPRESS_PERCENT || percent > MAX_IMAGE_COMPRESS_PERCENT) {
+            compressionError = "درصد کاهش حجم باید بین ${MIN_IMAGE_COMPRESS_PERCENT} تا ${MAX_IMAGE_COMPRESS_PERCENT} باشد."
+            compressionResult = null
+            return@LaunchedEffect
+        }
+        compressionBusy = true
+        compressionResult = null
+        compressionError = null
+        compressionSavedMessage = null
+        try {
+            compressionResult = withContext(Dispatchers.IO) {
+                compressImageForUpload(context, uri, kb, percent)
+            }
+        } catch (e: Exception) {
+            compressionError = e.message ?: "فشرده‌سازی تصویر ناموفق بود."
+        } finally {
+            compressionBusy = false
         }
     }
 
@@ -488,6 +617,10 @@ fun AdminPanelScreen(
             inputMode = loadedSettings.inputMode
             themeId = loadedSettings.theme
             timeoutSeconds = loadedSettings.timeoutSeconds
+            imageMaxKb = loadedSettings.imageMaxKb
+            imageCompressPercent = loadedSettings.imageCompressPercent
+            imageMaxKbInput = loadedSettings.imageMaxKb.toString()
+            imageCompressPercentInput = loadedSettings.imageCompressPercent.toString()
             // Active models are always shown first; within each group the
             // server order (priority) is preserved.
             models = loadedModels.sortedByDescending { it.enabled }
@@ -510,6 +643,36 @@ fun AdminPanelScreen(
         }
     }
 
+    if (compressionCameraOpen) {
+        CameraScreen(
+            onCaptured = { uri ->
+                compressionCameraOpen = false
+                compressionCropUri = uri
+            },
+            onCancel = { compressionCameraOpen = false }
+        )
+        return
+    }
+    compressionCropUri?.let { uri ->
+        CropScreen(
+            uri = uri,
+            useTextBoundsFallback = false,
+            onCropped = { cropped ->
+                compressionCropUri = null
+                compressionResult = null
+                compressionError = null
+                compressionSavedMessage = null
+                compressionTestUri = cropped
+                compressionRunKey += 1
+            },
+            onRetake = {
+                compressionCropUri = null
+                compressionCameraOpen = true
+            },
+            onCancel = { compressionCropUri = null }
+        )
+        return
+    }
     if (concurrencyCameraOpen) {
         CameraScreen(
             onCaptured = { uri ->
@@ -844,7 +1007,7 @@ fun AdminPanelScreen(
             }
             Spacer(Modifier.height(4.dp))
             Text(
-                "کلید API فقط روی سرور نگهداری می‌شود و در برنامه ذخیره یا نمایش داده نمی‌شود. مدلی که خطا یا محدودیت بدهد موقتاً کنار گذاشته می‌شود و بعد از پایان مهلت دوباره امتحان می‌شود.",
+                "کلید API فقط روی سرور نگهداری می‌شود و در برنامه ذخیره یا نمایش داده نمی‌شود. مدل آنلاین در صورت خطا یا محدودیت موقتاً کنار گذاشته می‌شود، اما مدل محلی هرگز کول‌داون نمی‌گیرد و بدون محدودیت زمان انتظار پاسخ می‌دهد. نوع هر مدل را از دکمهٔ ویرایش تغییر دهید.",
                 color = AdminMuted,
                 fontSize = 12.sp
             )
@@ -973,6 +1136,42 @@ fun AdminPanelScreen(
                             lineHeight = 18.sp
                         )
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(Color(0xFFE0F2F1))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text("محلی", color = AdminTeal, fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "بدون کول‌داون و بدون محدودیت زمان انتظار پاسخ می‌دهد.",
+                            color = AdminMuted,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(Color(0xFFE8EEF5))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text("آنلاین", color = AdminMuted, fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "با محدودیت زمان و کول‌داون موقت در صورت خطا.",
+                            color = AdminMuted,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
@@ -990,8 +1189,9 @@ fun AdminPanelScreen(
                 val disabledCount = models.size - enabledCount
                 for ((index, model) in models.withIndex()) {
                     val isEnabled = model.enabled
+                    val isLocal = model.kind == MODEL_KIND_LOCAL
                     val selected = model.id in selectedModelIds
-                    val cooling = model.cooldownUntil > nowMs
+                    val cooling = !isLocal && model.cooldownUntil > nowMs
                     val groupModels = models.filter { it.enabled == isEnabled }
                     val groupIndex = groupModels.indexOfFirst { it.id == model.id }.coerceAtLeast(0)
                     val groupTotal = if (isEnabled) enabledCount else disabledCount
@@ -1117,6 +1317,29 @@ fun AdminPanelScreen(
                                 }
                             }
                             Spacer(Modifier.height(4.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(99.dp))
+                                        .background(if (isLocal) Color(0xFFE0F2F1) else Color(0xFFE8EEF5))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        if (isLocal) "محلی" else "آنلاین",
+                                        color = if (isLocal) AdminTeal else AdminMuted,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    if (isLocal) "بدون کول‌داون و بدون محدودیت زمان انتظار"
+                                    else "با کول‌داون و محدودیت زمان انتظار",
+                                    color = if (isLocal) AdminTeal else AdminMuted,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Spacer(Modifier.height(2.dp))
                             Text("مدل: ${model.model}", color = AdminMuted, fontSize = 13.sp)
                             Text(
                                 model.baseUrl,
@@ -1637,6 +1860,271 @@ fun AdminPanelScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
+                        "فشرده‌سازی تصویر ارسالی",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = AdminInk
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "این تنظیمات فقط روی نسخهٔ فشردهٔ تصویر ارسالی اعمال می‌شود؛ تصویر اصلی برش برای OCR دست‌نخورده می‌ماند. حجم هدف برابر است با کمترینِ «حجم اصلی × (۱۰۰ − درصد)» و «حداکثر کیلوبایت».",
+                        color = AdminMuted,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = imageMaxKbInput,
+                            onValueChange = { value ->
+                                imageMaxKbInput = value.filter { it.isDigit() }.take(4)
+                                imageSettingsMessage = null
+                            },
+                            label = { Text("حداکثر حجم (کیلوبایت)") },
+                            singleLine = true,
+                            enabled = !busyAction,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = imageCompressPercentInput,
+                            onValueChange = { value ->
+                                imageCompressPercentInput = value.filter { it.isDigit() }.take(3)
+                                imageSettingsMessage = null
+                            },
+                            label = { Text("درصد کاهش حجم") },
+                            singleLine = true,
+                            enabled = !busyAction,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "محدودهٔ مجاز: حجم ${MIN_IMAGE_MAX_KB} تا ${MAX_IMAGE_MAX_KB} کیلوبایت، درصد ${MIN_IMAGE_COMPRESS_PERCENT} تا ${MAX_IMAGE_COMPRESS_PERCENT}. مقدار فعلی ذخیره‌شده: ${toPersianDigits(imageMaxKb.toString())} کیلوبایت و ${toPersianDigits(imageCompressPercent.toString())}٪",
+                        color = AdminMuted,
+                        fontSize = 11.sp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        TextButton(
+                            onClick = {
+                                if (!busyAction) {
+                                    imageMaxKbInput = MIN_IMAGE_MAX_KB.toString()
+                                    imageCompressPercentInput = MAX_IMAGE_COMPRESS_PERCENT.toString()
+                                    imageSettingsMessage = null
+                                }
+                            },
+                            enabled = !busyAction
+                        ) {
+                            Text(
+                                "بیشترین فشرده‌سازی (${MIN_IMAGE_MAX_KB}KB / ${MAX_IMAGE_COMPRESS_PERCENT}٪)",
+                                fontSize = 11.sp,
+                                color = AdminTeal,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Button(
+                            onClick = { saveImageSettings() },
+                            enabled = !busyAction,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AdminTeal,
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Text("ذخیرهٔ تنظیمات تصویر", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (imageSettingsMessage != null) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            imageSettingsMessage ?: "",
+                            color = if (imageSettingsMessage?.contains("ذخیره") == true) AdminGreen else AdminRed,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "آزمایش فشرده‌سازی",
+                        color = AdminInk,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 15.sp
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "با مقادیر وارد شده در کادرهای بالا عکس بگیرید یا از گالری انتخاب کنید، نتیجه را ببینید و فایل فشرده را ذخیره کنید.",
+                        color = AdminMuted,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                compressionResult = null
+                                compressionError = null
+                                compressionSavedMessage = null
+                                compressionTestUri = null
+                                compressionCameraOpen = true
+                            },
+                            enabled = !busyAction,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 9.dp)
+                        ) {
+                            Icon(Icons.Filled.CameraAlt, contentDescription = null, tint = AdminInk, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("دوربین", color = AdminInk, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                compressionResult = null
+                                compressionError = null
+                                compressionSavedMessage = null
+                                compressionTestUri = null
+                                compressionGalleryLauncher.launch("image/*")
+                            },
+                            enabled = !busyAction,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 9.dp)
+                        ) {
+                            Icon(Icons.Filled.PhotoLibrary, contentDescription = null, tint = AdminInk, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("گالری", color = AdminInk, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = { if (compressionTestUri != null) compressionRunKey += 1 },
+                            enabled = !compressionBusy && compressionTestUri != null,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 9.dp)
+                        ) {
+                            Text("اجرای مجدد", color = if (compressionTestUri != null) AdminInk else AdminMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (compressionBusy) {
+                        Spacer(Modifier.height(10.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = AdminTeal, strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("در حال فشرده‌سازی تصویر…", color = AdminMuted, fontSize = 12.sp)
+                        }
+                    }
+                    if (compressionError != null) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            compressionError ?: "",
+                            color = AdminRed,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
+                        )
+                    }
+                    compressionResult?.let { result ->
+                        val previewBitmap = remember(result.bytes) {
+                            runCatching { BitmapFactory.decodeByteArray(result.bytes, 0, result.bytes.size) }.getOrNull()
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        if (previewBitmap != null) {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = Color(0xFFF4F8FA)),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+                            ) {
+                                Image(
+                                    bitmap = previewBitmap.asImageBitmap(),
+                                    contentDescription = "پیش‌نمایش تصویر فشرده",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(220.dp)
+                                        .padding(8.dp)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFFEAF6F6)),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    "حجم اصلی: ${formatKilobytes(result.originalBytes)}",
+                                    color = AdminInk,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    "حجم هدف: ${formatKilobytes(result.targetBytes)}",
+                                    color = AdminInk,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    "خروجی فشرده: ${formatKilobytes(result.compressedBytes)} (${toPersianDigits(String.format(Locale.US, "%.1f", result.reductionPercent))}٪ کاهش)",
+                                    color = AdminGreen,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                                Text(
+                                    "ابعاد: ${toPersianDigits(result.width.toString())} × ${toPersianDigits(result.height.toString())} • کیفیت JPEG: ${toPersianDigits(result.quality.toString())}",
+                                    color = AdminMuted,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = {
+                                compressionSaveLauncher.launch(
+                                    "scan-answer-${imageMaxKbInput.trim().ifBlank { imageMaxKb.toString() }}kb-" +
+                                        "${imageCompressPercentInput.trim().ifBlank { imageCompressPercent.toString() }}pct.jpg"
+                                )
+                            },
+                            enabled = !compressionBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AdminTeal,
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Text("ذخیره / دانلود فایل فشرده", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (compressionSavedMessage != null) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            compressionSavedMessage ?: "",
+                            color = if (compressionSavedMessage?.contains("موفقیت") == true) AdminGreen else AdminRed,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
                         "حالت ارسال سؤال",
                         fontSize = 17.sp,
                         fontWeight = FontWeight.ExtraBold,
@@ -1800,9 +2288,9 @@ fun AdminPanelScreen(
     if (showBulkAddModel) {
         BulkModelDialog(
             onDismiss = { showBulkAddModel = false },
-            onSave = { label, baseUrl, model, apiKeys ->
+            onSave = { label, baseUrl, model, apiKeys, kind ->
                 perform {
-                    BackendApi.adminBulkAddModels(token, label, baseUrl, model, apiKeys)
+                    BackendApi.adminBulkAddModels(token, label, baseUrl, model, apiKeys, kind)
                 }
             }
         )
@@ -1811,9 +2299,9 @@ fun AdminPanelScreen(
         ModelEditDialog(
             initial = null,
             onDismiss = { showAddModel = false },
-            onSave = { label, baseUrl, apiKey, model ->
+            onSave = { label, baseUrl, apiKey, model, kind ->
                 perform {
-                    BackendApi.adminAddModel(token, label, baseUrl, apiKey, model)
+                    BackendApi.adminAddModel(token, label, baseUrl, apiKey, model, kind)
                 }
             }
         )
@@ -1822,7 +2310,7 @@ fun AdminPanelScreen(
         ModelEditDialog(
             initial = target,
             onDismiss = { editingModel = null },
-            onSave = { label, baseUrl, apiKey, model ->
+            onSave = { label, baseUrl, apiKey, model, kind ->
                 perform {
                     BackendApi.adminUpdateModel(
                         token,
@@ -1831,7 +2319,8 @@ fun AdminPanelScreen(
                         baseUrl = baseUrl,
                         apiKey = apiKey,
                         model = model,
-                        enabled = target.enabled
+                        enabled = target.enabled,
+                        kind = kind
                     )
                 }
             }
@@ -2356,6 +2845,71 @@ private fun ConcurrencyItemCard(
 }
 
 @Composable
+private fun ModelKindSelector(
+    kind: String,
+    enabled: Boolean,
+    onChange: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFFF4F8FA))
+            .padding(10.dp)
+    ) {
+        Text(
+            "نوع مدل",
+            color = AdminInk,
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = 13.sp
+        )
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = enabled) { onChange(MODEL_KIND_LOCAL) },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RadioButton(
+                selected = kind == MODEL_KIND_LOCAL,
+                onClick = { if (enabled) onChange(MODEL_KIND_LOCAL) },
+                enabled = enabled
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text("محلی (Local)", color = AdminInk, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(
+                    "از طریق تونل امن؛ بدون کول‌داون، بدون انتظار مجدد و بدون محدودیت زمان پاسخ.",
+                    color = AdminMuted,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = enabled) { onChange(MODEL_KIND_ONLINE) },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RadioButton(
+                selected = kind != MODEL_KIND_LOCAL,
+                onClick = { if (enabled) onChange(MODEL_KIND_ONLINE) },
+                enabled = enabled
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text("آنلاین (Online)", color = AdminInk, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(
+                    "سرویس ابری معمول؛ در صورت خطا یا محدودیت نرخ موقتاً کول‌داون می‌گیرد.",
+                    color = AdminMuted,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun InputModeOption(
     title: String,
     description: String,
@@ -2787,13 +3341,15 @@ private fun BulkModelDialog(
         label: String,
         baseUrl: String,
         model: String,
-        apiKeys: List<String>
+        apiKeys: List<String>,
+        kind: String
     ) -> String?
 ) {
     val scope = rememberCoroutineScope()
     var label by remember { mutableStateOf("") }
     var baseUrl by remember { mutableStateOf("") }
     var model by remember { mutableStateOf("") }
+    var kind by remember { mutableStateOf(MODEL_KIND_ONLINE) }
     var keysText by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
@@ -2843,6 +3399,11 @@ private fun BulkModelDialog(
                     enabled = !saving,
                     modifier = Modifier.fillMaxWidth()
                 )
+                ModelKindSelector(
+                    kind = kind,
+                    enabled = !saving,
+                    onChange = { kind = it }
+                )
                 OutlinedTextField(
                     value = keysText,
                     onValueChange = { keysText = it; error = null },
@@ -2884,7 +3445,7 @@ private fun BulkModelDialog(
                             scope.launch {
                                 saving = true
                                 savingStartedAt = SystemClock.elapsedRealtime()
-                                val result = onSave(label.trim(), url, model.trim(), keys)
+                                val result = onSave(label.trim(), url, model.trim(), keys, kind)
                                 saving = false
                                 if (result != null) error = result else onDismiss()
                             }
@@ -3047,7 +3608,8 @@ private fun ModelEditDialog(
         label: String,
         baseUrl: String,
         apiKey: String,
-        model: String
+        model: String,
+        kind: String
     ) -> String?
 ) {
     val scope = rememberCoroutineScope()
@@ -3055,6 +3617,7 @@ private fun ModelEditDialog(
     var baseUrl by remember { mutableStateOf(initial?.baseUrl ?: "") }
     var apiKey by remember { mutableStateOf("") }
     var model by remember { mutableStateOf(initial?.model ?: "") }
+    var kind by remember { mutableStateOf(sanitizeModelKind(initial?.kind)) }
     var error by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
     var savingStartedAt by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
@@ -3115,6 +3678,11 @@ private fun ModelEditDialog(
                     enabled = !saving,
                     modifier = Modifier.fillMaxWidth()
                 )
+                ModelKindSelector(
+                    kind = kind,
+                    enabled = !saving,
+                    onChange = { kind = it }
+                )
                 if (error != null) {
                     Text(
                         error ?: "",
@@ -3146,7 +3714,8 @@ private fun ModelEditDialog(
                                     label.trim(),
                                     url,
                                     apiKey.trim(),
-                                    model.trim()
+                                    model.trim(),
+                                    kind
                                 )
                                 saving = false
                                 if (result != null) error = result else onDismiss()

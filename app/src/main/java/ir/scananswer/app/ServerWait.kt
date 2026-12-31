@@ -79,7 +79,11 @@ data class TimeoutPrompt(
     val retry: () -> Unit
 )
 
-/** Seconds elapsed since [startedAt], capped at the configured timeout. */
+/**
+ * Seconds elapsed since [startedAt]. The timer stays visible and keeps
+ * counting even beyond [timeoutSeconds], because a local model has no
+ * server-side time limit; the configured limit only drives the progress bar.
+ */
 @Composable
 fun rememberElapsedSeconds(
     startedAt: Long,
@@ -93,9 +97,8 @@ fun rememberElapsedSeconds(
         while (true) {
             val elapsed = ((android.os.SystemClock.elapsedRealtime() - startedAt) / 1000L)
                 .toInt()
-                .coerceIn(0, limit)
+                .coerceAtLeast(0)
             seconds = elapsed
-            if (elapsed >= limit) break
             delay(250)
         }
     }
@@ -125,7 +128,8 @@ fun ServerWaitTimerLine(
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            "$textPrefix $seconds ثانیه از $limit ثانیه",
+            if (seconds > limit) "$textPrefix $seconds ثانیه"
+            else "$textPrefix $seconds ثانیه از $limit ثانیه",
             color = theme.muted,
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold
@@ -232,13 +236,15 @@ fun ServerBusyOverlay(info: BusyInfo?) {
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            "زمان: $seconds از $limit ثانیه",
+                            if (seconds > limit) "زمان: $seconds ثانیه"
+                            else "زمان: $seconds از $limit ثانیه",
                             color = theme.muted,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            "حداکثر $limit ثانیه",
+                            if (seconds > limit) "در حال انتظار برای پاسخ…"
+                            else "حداکثر $limit ثانیه",
                             color = theme.muted,
                             fontSize = 12.sp
                         )

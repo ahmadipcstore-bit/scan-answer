@@ -31,6 +31,14 @@ const val MAX_TIMEOUT_SECONDS = 120
 const val SERVER_TIMEOUT_SECONDS = DEFAULT_TIMEOUT_SECONDS
 private const val UPLOAD_TIMEOUT_MS = 180_000L
 const val LOW_INTERNET_MESSAGE = "کیفیت اینترنت شما مناسب نیست"
+const val DEFAULT_IMAGE_MAX_KB = 150
+const val MIN_IMAGE_MAX_KB = 20
+const val MAX_IMAGE_MAX_KB = 2048
+const val DEFAULT_IMAGE_COMPRESS_PERCENT = 80
+const val MIN_IMAGE_COMPRESS_PERCENT = 0
+const val MAX_IMAGE_COMPRESS_PERCENT = 95
+const val MODEL_KIND_ONLINE = "online"
+const val MODEL_KIND_LOCAL = "local"
 
 const val ADMIN_NATIONAL_CODE = "6160069306"
 const val BACKEND_BASE_URL = "https://scan-answer-api.alikhan6076.workers.dev"
@@ -44,6 +52,17 @@ fun sanitizeThemeId(value: String?): String = when (value?.trim()?.lowercase()) 
 
 fun sanitizeTimeoutSeconds(value: Int): Int =
     value.coerceIn(MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS)
+
+fun sanitizeImageMaxKb(value: Int): Int =
+    value.coerceIn(MIN_IMAGE_MAX_KB, MAX_IMAGE_MAX_KB)
+
+fun sanitizeImageCompressPercent(value: Int): Int =
+    value.coerceIn(MIN_IMAGE_COMPRESS_PERCENT, MAX_IMAGE_COMPRESS_PERCENT)
+
+fun sanitizeModelKind(value: String?): String = when (value?.trim()?.lowercase()) {
+    MODEL_KIND_LOCAL -> MODEL_KIND_LOCAL
+    else -> MODEL_KIND_ONLINE
+}
 
 fun sanitizeInputMode(value: String?): String = when (value?.trim()?.lowercase()) {
     "vision" -> "vision"
@@ -59,14 +78,18 @@ data class Session(
     val isAdmin: Boolean = false,
     val inputMode: String = "ocr",
     val theme: String = "classic",
-    val timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
+    val timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS,
+    val imageMaxKb: Int = DEFAULT_IMAGE_MAX_KB,
+    val imageCompressPercent: Int = DEFAULT_IMAGE_COMPRESS_PERCENT
 )
 
 data class AdminSettings(
     val systemPrompt: String,
     val inputMode: String = "ocr",
     val theme: String = "classic",
-    val timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS
+    val timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS,
+    val imageMaxKb: Int = DEFAULT_IMAGE_MAX_KB,
+    val imageCompressPercent: Int = DEFAULT_IMAGE_COMPRESS_PERCENT
 )
 
 data class AppUser(
@@ -86,6 +109,7 @@ data class AiModelConfig(
     val baseUrl: String,
     val apiKey: String,
     val model: String,
+    val kind: String = MODEL_KIND_ONLINE,
     val systemPrompt: String,
     val enabled: Boolean = true,
     val hasApiKey: Boolean = false,
@@ -219,6 +243,17 @@ object BackendApi {
 
     private val clientCache = ConcurrentHashMap<Int, OkHttpClient>()
 
+    // Ask requests may be answered by a local model with no server-side time
+    // limit. Keep the same visible timer in the UI, but do not abort the HTTP
+    // call on the client while the server is still waiting for the model.
+    private val longWaitClient: OkHttpClient by lazy {
+        baseClient.newBuilder()
+            .writeTimeout(180, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
     private fun clientFor(timeoutSeconds: Int): OkHttpClient {
         val seconds = sanitizeTimeoutSeconds(timeoutSeconds)
         return clientCache.getOrPut(seconds) {
@@ -275,7 +310,8 @@ object BackendApi {
             "/api/ask",
             token = token,
             body = JSONObject().put("text", text),
-            timeoutSeconds = timeoutSeconds
+            timeoutSeconds = timeoutSeconds,
+            ignoreResponseTimeout = true
         )
         return parseAskResult(data)
     }
@@ -296,6 +332,7 @@ object BackendApi {
                 .put("imageBase64", imageBase64)
                 .put("imageMime", imageMime),
             timeoutSeconds = timeoutSeconds,
+            ignoreResponseTimeout = true,
             onUploadProgress = onUploadProgress,
             onUploadComplete = onUploadComplete
         )
@@ -320,6 +357,7 @@ object BackendApi {
                 .put("imageBase64", imageBase64)
                 .put("imageMime", imageMime),
             timeoutSeconds = timeoutSeconds,
+            ignoreResponseTimeout = true,
             onUploadProgress = onUploadProgress,
             onUploadComplete = onUploadComplete
         )
@@ -397,7 +435,11 @@ object BackendApi {
             systemPrompt = data.optString("systemPrompt"),
             inputMode = sanitizeInputMode(data.optString("inputMode", "ocr")),
             theme = sanitizeThemeId(data.optString("theme", "classic")),
-            timeoutSeconds = sanitizeTimeoutSeconds(data.optInt("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS))
+            timeoutSeconds = sanitizeTimeoutSeconds(data.optInt("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS)),
+            imageMaxKb = sanitizeImageMaxKb(data.optInt("imageMaxKb", DEFAULT_IMAGE_MAX_KB)),
+            imageCompressPercent = sanitizeImageCompressPercent(
+                data.optInt("imageCompressPercent", DEFAULT_IMAGE_COMPRESS_PERCENT)
+            )
         )
     }
 
@@ -440,6 +482,17 @@ object BackendApi {
         )
     }
 
+    suspend fun adminSetImageSettings(token: String, maxKb: Int, compressPercent: Int) {
+        request(
+            "PUT",
+            "/api/admin/settings",
+            token = token,
+            body = JSONObject()
+                .put("imageMaxKb", sanitizeImageMaxKb(maxKb))
+                .put("imageCompressPercent", sanitizeImageCompressPercent(compressPercent))
+        )
+    }
+
     suspend fun adminListModels(token: String): List<AiModelConfig> {
         val data = request("GET", "/api/admin/models", token = token)
         return parseArray(data.optJSONArray("models")) { parseModel(it) }
@@ -450,12 +503,14 @@ object BackendApi {
         label: String,
         baseUrl: String,
         apiKey: String,
-        model: String
+        model: String,
+        kind: String = MODEL_KIND_ONLINE
     ): AiModelConfig {
         val body = JSONObject()
             .put("label", label)
             .put("baseUrl", baseUrl)
             .put("model", model)
+            .put("kind", sanitizeModelKind(kind))
             .put("enabled", true)
         if (apiKey.isNotBlank()) body.put("apiKey", apiKey)
         val data = request("POST", "/api/admin/models", token = token, body = body)
@@ -467,12 +522,14 @@ object BackendApi {
         label: String,
         baseUrl: String,
         model: String,
-        apiKeys: List<String>
+        apiKeys: List<String>,
+        kind: String = MODEL_KIND_ONLINE
     ): Int {
         val body = JSONObject()
             .put("label", label)
             .put("baseUrl", baseUrl)
             .put("model", model)
+            .put("kind", sanitizeModelKind(kind))
             .put("apiKeys", JSONArray(apiKeys))
         val data = request("POST", "/api/admin/models/bulk", token = token, body = body)
         return data.optInt("created", 0)
@@ -485,12 +542,14 @@ object BackendApi {
         baseUrl: String,
         apiKey: String,
         model: String,
-        enabled: Boolean
+        enabled: Boolean,
+        kind: String = MODEL_KIND_ONLINE
     ): AiModelConfig {
         val body = JSONObject()
             .put("label", label)
             .put("baseUrl", baseUrl)
             .put("model", model)
+            .put("kind", sanitizeModelKind(kind))
             .put("enabled", enabled)
         // A blank API key leaves the stored server-side key unchanged.
         if (apiKey.isNotBlank()) body.put("apiKey", apiKey)
@@ -530,7 +589,9 @@ object BackendApi {
     }
 
     suspend fun adminTestModel(token: String, id: String, mode: String): ModelTestResult {
-        val data = request(
+        // Local models may cold-start with no server-side time limit, so the
+        // admin test request must not be cut off by the normal client timeout.
+        val data = requestNoTimeout(
             "POST",
             "/api/admin/models/${encode(id)}/test",
             token = token,
@@ -632,6 +693,7 @@ object BackendApi {
         token: String? = null,
         body: JSONObject? = null,
         timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS,
+        ignoreResponseTimeout: Boolean = false,
         onUploadProgress: ((sent: Long, total: Long) -> Unit)? = null,
         onUploadComplete: (() -> Unit)? = null
     ): JSONObject {
@@ -663,9 +725,10 @@ object BackendApi {
         } else {
             (safeTimeout + 2L) * 1000L
         }
-        val result = withTimeoutOrNull(callTimeoutMs) {
+        val execute: suspend () -> JSONObject = {
             suspendCancellableCoroutine<JSONObject> { continuation ->
-                val call = clientFor(safeTimeout).newCall(request)
+                val client = if (ignoreResponseTimeout) longWaitClient else clientFor(safeTimeout)
+                val call = client.newCall(request)
                 continuation.invokeOnCancellation { runCatching { call.cancel() } }
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: IOException) {
@@ -699,6 +762,8 @@ object BackendApi {
                 })
             }
         }
+        if (ignoreResponseTimeout) return execute()
+        val result = withTimeoutOrNull(callTimeoutMs) { execute() }
         return result ?: throw ApiException(LOW_INTERNET_MESSAGE, 408)
     }
 
@@ -788,7 +853,11 @@ object BackendApi {
         isAdmin = o.optBoolean("isAdmin", false),
         inputMode = sanitizeInputMode(o.optString("inputMode", "ocr")),
         theme = sanitizeThemeId(o.optString("theme", "classic")),
-        timeoutSeconds = sanitizeTimeoutSeconds(o.optInt("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS))
+        timeoutSeconds = sanitizeTimeoutSeconds(o.optInt("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS)),
+        imageMaxKb = sanitizeImageMaxKb(o.optInt("imageMaxKb", DEFAULT_IMAGE_MAX_KB)),
+        imageCompressPercent = sanitizeImageCompressPercent(
+            o.optInt("imageCompressPercent", DEFAULT_IMAGE_COMPRESS_PERCENT)
+        )
     )
 
     private fun parseUser(o: JSONObject): AppUser {
@@ -810,6 +879,7 @@ object BackendApi {
         baseUrl = o.optString("baseUrl"),
         apiKey = "",
         model = o.optString("model"),
+        kind = sanitizeModelKind(o.optString("kind", MODEL_KIND_ONLINE)),
         systemPrompt = o.optString("systemPrompt"),
         enabled = o.optBoolean("enabled", true),
         hasApiKey = o.optBoolean("hasApiKey", false),

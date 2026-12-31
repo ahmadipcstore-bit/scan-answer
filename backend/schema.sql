@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS models (
   base_url TEXT NOT NULL,
   api_key_enc TEXT NOT NULL DEFAULT '',
   model TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'online',
   system_prompt TEXT NOT NULL DEFAULT '',
   enabled INTEGER NOT NULL DEFAULT 1,
   position INTEGER NOT NULL DEFAULT 0,
@@ -69,3 +70,5 @@ CREATE TABLE IF NOT EXISTS answer_cache (
 INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('input_mode', 'ocr', 0);
 INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('theme', 'classic', 0);
 INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('timeout_seconds', '30', 0);
+INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('image_max_kb', '150', 0);
+INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('image_compress_percent', '80', 0);

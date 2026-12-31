@@ -84,16 +84,127 @@ fun rotateBitmap(bitmap: Bitmap, degrees: Float): Bitmap {
     return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
 }
 
+data class ImageCompressionResult(
+    val bytes: ByteArray,
+    val originalBytes: Long,
+    val targetBytes: Long,
+    val width: Int,
+    val height: Int,
+    val quality: Int
+) {
+    val compressedBytes: Long get() = bytes.size.toLong()
+    val reductionPercent: Double
+        get() = if (originalBytes > 0) {
+            (1.0 - compressedBytes.toDouble() / originalBytes.toDouble()) * 100.0
+        } else 0.0
+}
+
+private data class EncodedJpeg(
+    val bytes: ByteArray,
+    val quality: Int,
+    val width: Int,
+    val height: Int
+)
+
+private fun countImageBytes(context: Context, uri: Uri): Long {
+    return try {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            val buffer = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+            }
+            total
+        } ?: 0L
+    } catch (_: Exception) {
+        0L
+    }
+}
+
+private fun encodeJpegBytes(bitmap: Bitmap, quality: Int): ByteArray {
+    val output = ByteArrayOutputStream()
+    bitmap.compress(Bitmap.CompressFormat.JPEG, quality, output)
+    return output.toByteArray()
+}
+
 /**
- * Re-encodes the cropped question photo as a reasonably small upright JPEG
- * (base64) for direct image input to a vision-capable model.
+ * Finds the highest JPEG quality (and, if needed, the largest scale) whose
+ * encoded size does not exceed [targetBytes]. Keeps resolution as high as
+ * possible for readable question text while still respecting the hard size
+ * target configured by the admin.
  */
-fun encodeImageBase64ForUpload(
+private fun encodeBitmapUnderTarget(base: Bitmap, targetBytes: Long): EncodedJpeg {
+    var scale = 1.0
+    var fallback: EncodedJpeg? = null
+    while (true) {
+        val candidate = if (scale >= 0.999) {
+            base
+        } else {
+            Bitmap.createScaledBitmap(
+                base,
+                (base.width * scale).roundToInt().coerceAtLeast(1),
+                (base.height * scale).roundToInt().coerceAtLeast(1),
+                true
+            )
+        }
+        try {
+            val minQuality = if (scale >= 0.999) 28 else 24
+            val maxQuality = 88
+            val minBytes = encodeJpegBytes(candidate, minQuality)
+            if (minBytes.size <= targetBytes) {
+                var best = minBytes
+                var bestQuality = minQuality
+                var low = minQuality + 1
+                var high = maxQuality
+                while (low <= high) {
+                    val mid = (low + high) / 2
+                    val bytes = encodeJpegBytes(candidate, mid)
+                    if (bytes.size <= targetBytes) {
+                        best = bytes
+                        bestQuality = mid
+                        low = mid + 1
+                    } else {
+                        high = mid - 1
+                    }
+                }
+                return EncodedJpeg(best, bestQuality, candidate.width, candidate.height)
+            }
+            if (fallback == null || minBytes.size < fallback.bytes.size) {
+                fallback = EncodedJpeg(minBytes, minQuality, candidate.width, candidate.height)
+            }
+            if (scale <= 0.45) {
+                val lowest = encodeJpegBytes(candidate, 20)
+                if (lowest.size < fallback.bytes.size) {
+                    fallback = EncodedJpeg(lowest, 20, candidate.width, candidate.height)
+                }
+                return fallback
+            }
+            scale *= 0.85
+        } finally {
+            if (candidate !== base) candidate.recycle()
+        }
+    }
+}
+
+/**
+ * Compresses the cropped question image for upload. The target is the smaller
+ * of:
+ *   originalBytes * (100 - compressPercent) / 100
+ *   maxKb * 1024
+ * The full-quality crop on disk stays untouched for local OCR.
+ */
+fun compressImageForUpload(
     context: Context,
     uri: Uri,
-    maxDimension: Int = 1440,
-    quality: Int = 84
-): String {
+    maxKb: Int = DEFAULT_IMAGE_MAX_KB,
+    compressPercent: Int = DEFAULT_IMAGE_COMPRESS_PERCENT,
+    maxDimension: Int = 1440
+): ImageCompressionResult {
+    val originalBytes = countImageBytes(context, uri)
+    val safeMaxKb = sanitizeImageMaxKb(maxKb)
+    val safePercent = sanitizeImageCompressPercent(compressPercent)
     val decoded = decodeOrientedBitmap(context, uri, maxDimension)
         ?: throw IllegalStateException("خواندن تصویر سؤال ناموفق بود.")
     val corrected = autocontrastBitmap(decoded)
@@ -106,28 +217,46 @@ fun encodeImageBase64ForUpload(
             (corrected.width * ratio).roundToInt().coerceAtLeast(1),
             (corrected.height * ratio).roundToInt().coerceAtLeast(1),
             true
-        )
+        ).also { corrected.recycle() }
     } else {
         corrected
     }
     try {
-        var output = ByteArrayOutputStream()
-        prepared.compress(Bitmap.CompressFormat.JPEG, quality, output)
-        var bytes = output.toByteArray()
-        if (bytes.size > 2_000_000) {
-            output = ByteArrayOutputStream()
-            prepared.compress(Bitmap.CompressFormat.JPEG, 70, output)
-            bytes = output.toByteArray()
-        }
-        return Base64.encodeToString(bytes, Base64.NO_WRAP)
-    } finally {
-        if (prepared !== corrected) {
-            prepared.recycle()
-            corrected.recycle()
+        val maxBytes = safeMaxKb.toLong() * 1024L
+        val percentBytes = if (originalBytes > 0L) {
+            originalBytes * (100 - safePercent) / 100L
         } else {
-            corrected.recycle()
+            maxBytes
         }
+        val targetBytes = minOf(maxBytes, percentBytes).coerceAtLeast(8L * 1024L)
+        val encoded = encodeBitmapUnderTarget(prepared, targetBytes)
+        val effectiveOriginal = if (originalBytes > 0L) originalBytes else encoded.bytes.size.toLong()
+        return ImageCompressionResult(
+            bytes = encoded.bytes,
+            originalBytes = effectiveOriginal,
+            targetBytes = targetBytes,
+            width = encoded.width,
+            height = encoded.height,
+            quality = encoded.quality
+        )
+    } finally {
+        if (!prepared.isRecycled) prepared.recycle()
     }
+}
+
+/**
+ * Compresses the cropped photo according to the admin upload settings and
+ * returns a base64 JPEG for direct image input to a vision-capable model.
+ */
+fun encodeImageBase64ForUpload(
+    context: Context,
+    uri: Uri,
+    maxKb: Int = DEFAULT_IMAGE_MAX_KB,
+    compressPercent: Int = DEFAULT_IMAGE_COMPRESS_PERCENT,
+    maxDimension: Int = 1440
+): String {
+    val result = compressImageForUpload(context, uri, maxKb, compressPercent, maxDimension)
+    return Base64.encodeToString(result.bytes, Base64.NO_WRAP)
 }
 
 /**

@@ -11,6 +11,14 @@ const INPUT_MODE_BOTH = 'both';
 const DEFAULT_TIMEOUT_SECONDS = 30;
 const MIN_TIMEOUT_SECONDS = 10;
 const MAX_TIMEOUT_SECONDS = 120;
+const MODEL_KIND_ONLINE = 'online';
+const MODEL_KIND_LOCAL = 'local';
+const DEFAULT_IMAGE_MAX_KB = 150;
+const MIN_IMAGE_MAX_KB = 20;
+const MAX_IMAGE_MAX_KB = 2048;
+const DEFAULT_IMAGE_COMPRESS_PERCENT = 80;
+const MIN_IMAGE_COMPRESS_PERCENT = 0;
+const MAX_IMAGE_COMPRESS_PERCENT = 95;
 const DEFAULT_THEME = 'classic';
 const VALID_THEMES = ['classic', 'midnight', 'minimal', 'royal'];
 const VISION_QUESTION_PLACEHOLDER = 'تصویر سؤال';
@@ -232,6 +240,7 @@ function publicModel(row) {
     label: String(row.label || ''),
     baseUrl: String(row.base_url || ''),
     model: String(row.model || ''),
+    kind: normalizeModelKind(row.kind),
     systemPrompt: String(row.system_prompt || ''),
     enabled: Number(row.enabled) === 1,
     hasApiKey: !!String(row.api_key_enc || ''),
@@ -371,6 +380,59 @@ async function getTheme(env) {
   return DEFAULT_THEME;
 }
 
+function normalizeModelKind(value) {
+  const kind = String(value ?? '').trim().toLowerCase();
+  return kind === MODEL_KIND_LOCAL ? MODEL_KIND_LOCAL : MODEL_KIND_ONLINE;
+}
+
+function isLocalModel(row) {
+  return normalizeModelKind(row && row.kind) === MODEL_KIND_LOCAL;
+}
+
+function normalizeImageMaxKb(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const rounded = Math.round(n);
+  if (rounded < MIN_IMAGE_MAX_KB || rounded > MAX_IMAGE_MAX_KB) return null;
+  return rounded;
+}
+
+async function getImageMaxKb(env) {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT value FROM settings WHERE key = 'image_max_kb'"
+    ).first();
+    const parsed = normalizeImageMaxKb(row && row.value);
+    if (parsed) return parsed;
+  } catch (_) {
+    // The settings table may not exist yet on older databases.
+  }
+  return DEFAULT_IMAGE_MAX_KB;
+}
+
+function normalizeImageCompressPercent(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const rounded = Math.round(n);
+  if (rounded < MIN_IMAGE_COMPRESS_PERCENT || rounded > MAX_IMAGE_COMPRESS_PERCENT) return null;
+  return rounded;
+}
+
+async function getImageCompressPercent(env) {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT value FROM settings WHERE key = 'image_compress_percent'"
+    ).first();
+    const parsed = normalizeImageCompressPercent(row && row.value);
+    if (parsed !== null) return parsed;
+  } catch (_) {
+    // The settings table may not exist yet on older databases.
+  }
+  return DEFAULT_IMAGE_COMPRESS_PERCENT;
+}
+
 function normalizeTimeoutSeconds(value) {
   if (value === null || value === undefined || value === '') return null;
   const n = Number(value);
@@ -431,6 +493,8 @@ async function handleLogin(request, env) {
     const inputMode = await getInputMode(env);
     const theme = await getTheme(env);
     const timeoutSeconds = await getTimeoutSeconds(env);
+    const imageMaxKb = await getImageMaxKb(env);
+    const imageCompressPercent = await getImageCompressPercent(env);
 
     if (code === ADMIN_NATIONAL_CODE) {
       const pin = String(body.pin ?? '').trim();
@@ -448,6 +512,8 @@ async function handleLogin(request, env) {
         inputMode,
         theme,
         timeoutSeconds,
+        imageMaxKb,
+        imageCompressPercent,
       };
       return ok({ token, session });
     }
@@ -468,6 +534,8 @@ async function handleLogin(request, env) {
       inputMode,
       theme,
       timeoutSeconds,
+      imageMaxKb,
+      imageCompressPercent,
     };
     return ok({ token, session });
   } catch (err) {
@@ -498,8 +566,17 @@ async function handleMe(request, env) {
     const inputMode = await getInputMode(env);
     const theme = await getTheme(env);
     const timeoutSeconds = await getTimeoutSeconds(env);
+    const imageMaxKb = await getImageMaxKb(env);
+    const imageCompressPercent = await getImageCompressPercent(env);
     return ok({
-      session: { ...sessionFromAuth(auth), inputMode, theme, timeoutSeconds },
+      session: {
+        ...sessionFromAuth(auth),
+        inputMode,
+        theme,
+        timeoutSeconds,
+        imageMaxKb,
+        imageCompressPercent,
+      },
     });
   } catch (err) {
     const parsed = parseHttpError(err, 401);
@@ -621,11 +698,15 @@ async function updateModelSuccess(env, modelId, latencyMs, isTest = false) {
   }
 }
 
-async function updateModelFailure(env, modelId, err, latencyMs, isTest = false) {
+async function updateModelFailure(env, modelId, err, latencyMs, isTest = false, modelKind = MODEL_KIND_ONLINE) {
   const now = Date.now();
   const kind = (err && err.kind) || 'error';
   const message = String((err && err.message) || 'خطای نامشخص').slice(0, 300);
-  const cooldownUntil = now + cooldownForAiError(err);
+  // Local models are never put on cooldown: if they recover a moment later,
+  // the very next request should immediately use them again.
+  const cooldownUntil = normalizeModelKind(modelKind) === MODEL_KIND_LOCAL
+    ? 0
+    : now + cooldownForAiError(err);
   try {
     if (isTest) {
       await env.DB.prepare(
@@ -714,7 +795,9 @@ async function handleAsk(request, env) {
       }
     }
 
-    const readyModels = models.filter((m) => Number(m.cooldown_until || 0) <= now);
+    const readyModels = models.filter(
+      (m) => isLocalModel(m) || Number(m.cooldown_until || 0) <= now
+    );
     if (readyModels.length === 0) {
       const nextAt = Math.min(...models.map((m) => Number(m.cooldown_until || 0)));
       const waitSec = Math.max(1, Math.ceil((nextAt - now) / 1000));
@@ -731,18 +814,26 @@ async function handleAsk(request, env) {
     let answer = '';
     let usedModel = null;
     let lastError = null;
+    let lastModelWasLocal = false;
     const deadline = Date.now() + totalBudgetMs;
     outer: for (const model of readyModels) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const remainingMs = deadline - Date.now();
-        if (remainingMs < 2000) {
-          lastError = lastError || new AiError('مهلت پاسخ‌گویی سرویس به پایان رسید.', 'timeout');
-          break outer;
+      const local = isLocalModel(model);
+      const maxAttempts = local ? 1 : 2;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        let timeoutMs = 0;
+        if (!local) {
+          const remainingMs = deadline - Date.now();
+          if (remainingMs < 2000) {
+            lastError = lastError || new AiError('مهلت پاسخ‌گویی سرویس به پایان رسید.', 'timeout');
+            // Still give any later local model its chance with no time limit.
+            continue outer;
+          }
+          timeoutMs = Math.max(1500, Math.min(remainingMs - 250, perModelBudgetMs));
         }
         const startedAt = Date.now();
         try {
           answer = await callModel(env, model, text, systemPrompt, {
-            timeoutMs: Math.max(1500, Math.min(remainingMs - 250, perModelBudgetMs)),
+            timeoutMs,
             imageBase64: image ? image.base64 : '',
             imageMime: image ? image.mime : 'image/jpeg',
           });
@@ -752,10 +843,12 @@ async function handleAsk(request, env) {
         } catch (err) {
           const latency = Date.now() - startedAt;
           lastError = err;
-          await updateModelFailure(env, model.id, err, latency);
+          lastModelWasLocal = local;
+          await updateModelFailure(env, model.id, err, latency, false, model.kind);
           console.warn('Model failed:', model.id, err && err.message ? err.message : err);
           const waitMs = Number(err && err.retryAfterMs) || 0;
           if (
+            !local &&
             attempt === 0 &&
             err &&
             err.kind === 'rate_limit' &&
@@ -771,7 +864,7 @@ async function handleAsk(request, env) {
     }
     if (!answer) {
       const kind = lastError && lastError.kind;
-      const timedOut = kind === 'timeout' || Date.now() >= deadline - 600;
+      const timedOut = kind === 'timeout' || (!lastModelWasLocal && Date.now() >= deadline - 600);
       if (auth.isAdmin) {
         const detail = lastError && lastError.message ? lastError.message : 'نامشخص';
         return fail(
@@ -951,15 +1044,16 @@ async function testModelRow(env, modelRow, mode) {
   const isTest = true;
   try {
     let answer;
+    const local = isLocalModel(modelRow);
     if (mode === 'prompt') {
       const prompt = await getSystemPrompt(env);
       answer = await callModel(env, modelRow, SAMPLE_PROMPT_QUESTION, prompt, {
-        timeoutMs: 15_000,
+        timeoutMs: local ? 0 : 15_000,
         maxTokens: 120,
       });
     } else {
       answer = await callModel(env, modelRow, 'فقط کلمهٔ تست را بنویس.', '', {
-        timeoutMs: 12_000,
+        timeoutMs: local ? 0 : 12_000,
         maxTokens: 16,
         rawUser: true,
       });
@@ -969,7 +1063,7 @@ async function testModelRow(env, modelRow, mode) {
     return { success: true, latencyMs, answer, status: 'ok', error: '', retryAfterMs: 0 };
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
-    await updateModelFailure(env, modelRow.id, err, latencyMs, isTest);
+    await updateModelFailure(env, modelRow.id, err, latencyMs, isTest, modelRow.kind);
     return {
       success: false,
       latencyMs,
@@ -1155,7 +1249,9 @@ async function handleAdmin(request, env, subPath) {
         const inputMode = await getInputMode(env);
         const theme = await getTheme(env);
         const timeoutSeconds = await getTimeoutSeconds(env);
-        return ok({ systemPrompt, inputMode, theme, timeoutSeconds });
+        const imageMaxKb = await getImageMaxKb(env);
+        const imageCompressPercent = await getImageCompressPercent(env);
+        return ok({ systemPrompt, inputMode, theme, timeoutSeconds, imageMaxKb, imageCompressPercent });
       }
       if (parts.length === 1 && method === 'PUT') {
         const body = await readJson(request);
@@ -1163,7 +1259,9 @@ async function handleAdmin(request, env, subPath) {
         const hasMode = Object.prototype.hasOwnProperty.call(body, 'inputMode');
         const hasTheme = Object.prototype.hasOwnProperty.call(body, 'theme');
         const hasTimeout = Object.prototype.hasOwnProperty.call(body, 'timeoutSeconds');
-        if (!hasPrompt && !hasMode && !hasTheme && !hasTimeout) {
+        const hasImageMaxKb = Object.prototype.hasOwnProperty.call(body, 'imageMaxKb');
+        const hasImageCompressPercent = Object.prototype.hasOwnProperty.call(body, 'imageCompressPercent');
+        if (!hasPrompt && !hasMode && !hasTheme && !hasTimeout && !hasImageMaxKb && !hasImageCompressPercent) {
           return fail('مقداری برای ذخیره ارسال نشده است.', 400);
         }
         let effective = '';
@@ -1194,16 +1292,40 @@ async function handleAdmin(request, env, subPath) {
             );
           }
         }
+        let imageMaxKb = null;
+        if (hasImageMaxKb) {
+          imageMaxKb = normalizeImageMaxKb(body.imageMaxKb);
+          if (!imageMaxKb) {
+            return fail(
+              `حداکثر حجم تصویر باید بین ${MIN_IMAGE_MAX_KB} تا ${MAX_IMAGE_MAX_KB} کیلوبایت باشد.`,
+              400
+            );
+          }
+        }
+        let imageCompressPercent = null;
+        if (hasImageCompressPercent) {
+          imageCompressPercent = normalizeImageCompressPercent(body.imageCompressPercent);
+          if (imageCompressPercent === null) {
+            return fail(
+              `درصد کاهش حجم تصویر باید بین ${MIN_IMAGE_COMPRESS_PERCENT} تا ${MAX_IMAGE_COMPRESS_PERCENT} باشد.`,
+              400
+            );
+          }
+        }
         const now = Date.now();
         if (hasPrompt) await putSetting(env, 'system_prompt', effective, now);
         if (hasMode) await putSetting(env, 'input_mode', mode, now);
         if (hasTheme) await putSetting(env, 'theme', theme, now);
         if (hasTimeout) await putSetting(env, 'timeout_seconds', String(timeoutSeconds), now);
+        if (hasImageMaxKb) await putSetting(env, 'image_max_kb', String(imageMaxKb), now);
+        if (hasImageCompressPercent) await putSetting(env, 'image_compress_percent', String(imageCompressPercent), now);
         return ok({
           systemPrompt: await getSystemPrompt(env),
           inputMode: await getInputMode(env),
           theme: await getTheme(env),
           timeoutSeconds: await getTimeoutSeconds(env),
+          imageMaxKb: await getImageMaxKb(env),
+          imageCompressPercent: await getImageCompressPercent(env),
         });
       }
       if (parts.length === 2 && parts[1] === 'pin' && method === 'PUT') {
@@ -1323,7 +1445,7 @@ async function handleAdmin(request, env, subPath) {
         const newId = crypto.randomUUID();
         const now = Date.now();
         await env.DB.prepare(
-          'INSERT INTO models (id, label, base_url, api_key_enc, model, system_prompt, enabled, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          'INSERT INTO models (id, label, base_url, api_key_enc, model, kind, system_prompt, enabled, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         )
           .bind(
             newId,
@@ -1331,6 +1453,7 @@ async function handleAdmin(request, env, subPath) {
             existing.base_url,
             enc,
             existing.model,
+            normalizeModelKind(existing.kind),
             '',
             1,
             nextPos,
@@ -1356,7 +1479,7 @@ async function handleAdmin(request, env, subPath) {
         const id = crypto.randomUUID();
         const now = Date.now();
         await env.DB.prepare(
-          'INSERT INTO models (id, label, base_url, api_key_enc, model, system_prompt, enabled, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          'INSERT INTO models (id, label, base_url, api_key_enc, model, kind, system_prompt, enabled, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         )
           .bind(
             id,
@@ -1364,6 +1487,7 @@ async function handleAdmin(request, env, subPath) {
             fields.baseUrl,
             enc,
             fields.model,
+            fields.kind,
             fields.systemPrompt,
             fields.enabled ? 1 : 0,
             nextPos,
@@ -1390,6 +1514,10 @@ async function handleAdmin(request, env, subPath) {
         if (keys.length > 50) return fail('حداکثر ۵۰ کلید در هر بار مجاز است.', 400);
         if (keys.some((k) => k.length > 500)) return fail('طول یکی از کلیدها نامعتبر است.', 400);
         const label = baseLabel || model;
+        const bulkKind = body.kind !== undefined ? String(body.kind ?? '').trim().toLowerCase() : MODEL_KIND_ONLINE;
+        if (bulkKind !== MODEL_KIND_ONLINE && bulkKind !== MODEL_KIND_LOCAL) {
+          return fail('نوع مدل باید online یا local باشد.', 400);
+        }
         const maxRow = await env.DB.prepare('SELECT COALESCE(MAX(position), 0) AS maxPos FROM models').first();
         const startPos = Number(maxRow ? maxRow.maxPos : 0) + 1;
         const now = Date.now();
@@ -1402,8 +1530,8 @@ async function handleAdmin(request, env, subPath) {
           const itemLabel = keys.length === 1 ? label : `${label} ${i + 1}`;
           statements.push(
             env.DB.prepare(
-              'INSERT INTO models (id, label, base_url, api_key_enc, model, system_prompt, enabled, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-            ).bind(id, itemLabel, baseUrl, enc, model, '', 1, startPos + i, now + i, now + i)
+              'INSERT INTO models (id, label, base_url, api_key_enc, model, kind, system_prompt, enabled, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            ).bind(id, itemLabel, baseUrl, enc, model, bulkKind, '', 1, startPos + i, now + i, now + i)
           );
         }
         await env.DB.batch(statements);
@@ -1427,13 +1555,14 @@ async function handleAdmin(request, env, subPath) {
         if (body.clearApiKey === true) enc = '';
         const now = Date.now();
         await env.DB.prepare(
-          'UPDATE models SET label = ?, base_url = ?, api_key_enc = ?, model = ?, system_prompt = ?, enabled = ?, updated_at = ? WHERE id = ?'
+          'UPDATE models SET label = ?, base_url = ?, api_key_enc = ?, model = ?, kind = ?, system_prompt = ?, enabled = ?, updated_at = ? WHERE id = ?'
         )
           .bind(
             fields.label,
             fields.baseUrl,
             enc,
             fields.model,
+            fields.kind,
             fields.systemPrompt,
             fields.enabled ? 1 : 0,
             now,
@@ -1589,8 +1718,16 @@ function validateModelFields(body, isCreate, existing) {
     throw new HttpError('آدرس API باید با http:// یا https:// شروع شود.', 400);
   }
   if (!model) throw new HttpError('شناسهٔ مدل را وارد کنید.', 400);
+  let kind = existing ? normalizeModelKind(existing.kind) : MODEL_KIND_ONLINE;
+  if (body.kind !== undefined) {
+    const rawKind = String(body.kind ?? '').trim().toLowerCase();
+    if (rawKind !== MODEL_KIND_ONLINE && rawKind !== MODEL_KIND_LOCAL) {
+      throw new HttpError('نوع مدل باید online یا local باشد.', 400);
+    }
+    kind = rawKind;
+  }
   let enabled = true;
   if (typeof body.enabled === 'boolean') enabled = body.enabled;
   else if (existing) enabled = Number(existing.enabled) === 1;
-  return { label, baseUrl, model, systemPrompt, enabled };
+  return { label, baseUrl, model, kind, systemPrompt, enabled };
 }

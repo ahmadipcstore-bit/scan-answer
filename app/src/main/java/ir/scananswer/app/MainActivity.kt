@@ -153,6 +153,8 @@ private enum class Screen { Login, Home, History, Camera, Crop, Preview, Admin }
 
 private data class PreviousQa(val question: String, val answer: String)
 
+private data class AskRequest(val text: String, val imageUri: Uri?)
+
 private val BouncySpring = spring<Float>(
     dampingRatio = 0.38f,
     stiffness = 240f
@@ -171,6 +173,8 @@ private fun sessionToJson(session: Session): String = JSONObject()
     .put("inputMode", session.inputMode)
     .put("theme", session.theme)
     .put("timeoutSeconds", session.timeoutSeconds)
+    .put("imageMaxKb", session.imageMaxKb)
+    .put("imageCompressPercent", session.imageCompressPercent)
     .toString()
 
 private fun sessionFromJson(raw: String?): Session? {
@@ -188,6 +192,12 @@ private fun sessionFromJson(raw: String?): Session? {
             theme = sanitizeThemeId(o.optString("theme", "classic")),
             timeoutSeconds = sanitizeTimeoutSeconds(
                 o.optInt("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS)
+            ),
+            imageMaxKb = sanitizeImageMaxKb(
+                o.optInt("imageMaxKb", DEFAULT_IMAGE_MAX_KB)
+            ),
+            imageCompressPercent = sanitizeImageCompressPercent(
+                o.optInt("imageCompressPercent", DEFAULT_IMAGE_COMPRESS_PERCENT)
             )
         )
     } catch (_: Exception) {
@@ -329,6 +339,8 @@ private fun ScanAnswerApp() {
     var sending by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
     var capturedUri by remember { mutableStateOf<Uri?>(null) }
+    var lastAskRequest by remember { mutableStateOf<AskRequest?>(null) }
+    var retryAllowed by remember { mutableStateOf(true) }
 
     fun saveAuth(token: String?, value: Session?) {
         val editor = prefs.edit()
@@ -356,6 +368,8 @@ private fun ScanAnswerApp() {
         showPreviousAnswer = false
         capturedUri = null
         sending = false
+        lastAskRequest = null
+        retryAllowed = true
         errorText = message
         screen = Screen.Login
     }
@@ -443,6 +457,14 @@ private fun ScanAnswerApp() {
         val waitSeconds = sanitizeTimeoutSeconds(
             session?.timeoutSeconds ?: DEFAULT_TIMEOUT_SECONDS
         )
+        val imageMaxKb = sanitizeImageMaxKb(
+            session?.imageMaxKb ?: DEFAULT_IMAGE_MAX_KB
+        )
+        val compressPercent = sanitizeImageCompressPercent(
+            session?.imageCompressPercent ?: DEFAULT_IMAGE_COMPRESS_PERCENT
+        )
+        lastAskRequest = AskRequest(text, imageUri)
+        retryAllowed = true
         sending = true
         timeoutPrompt = null
         errorText = null
@@ -460,7 +482,7 @@ private fun ScanAnswerApp() {
         try {
             val result = if (imageUri != null) {
                 val base64 = withContext(Dispatchers.IO) {
-                    encodeImageBase64ForUpload(context, imageUri)
+                    encodeImageBase64ForUpload(context, imageUri, imageMaxKb, compressPercent)
                 }
                 val imageBytes = base64ByteSize(base64)
                 busyInfo = BusyInfo(
@@ -567,6 +589,7 @@ private fun ScanAnswerApp() {
                             saveAuth(token, updated)
                         }
                     }
+                    retryAllowed = false
                     errorText = e.message ?: "سهمیه شما تمام شده است."
                 }
                 else -> {
@@ -601,6 +624,8 @@ private fun ScanAnswerApp() {
             scope.launch { performAsk(token, "", uri) }
             return
         }
+        lastAskRequest = null
+        retryAllowed = true
         sending = true
         timeoutPrompt = null
         errorText = null
@@ -645,6 +670,28 @@ private fun ScanAnswerApp() {
         }
     }
 
+    fun retryCurrentAsk() {
+        if (sending || !retryAllowed) return
+        val token = authToken
+        if (token == null) {
+            endSession("نشست شما منقضی شده است. لطفاً دوباره وارد شوید.")
+            return
+        }
+        val pending = lastAskRequest
+        if (pending != null) {
+            timeoutPrompt = null
+            errorText = null
+            scope.launch { performAsk(token, pending.text, pending.imageUri) }
+        } else {
+            val uri = previewUri
+            if (uri != null) {
+                timeoutPrompt = null
+                errorText = null
+                sendCropped(uri)
+            }
+        }
+    }
+
     fun openCamera() {
         val current = session
         if (current == null) {
@@ -658,6 +705,8 @@ private fun ScanAnswerApp() {
         }
         errorText = null
         answer = null
+        lastAskRequest = null
+        retryAllowed = true
         screen = Screen.Camera
     }
 
@@ -685,7 +734,10 @@ private fun ScanAnswerApp() {
             Screen.Preview -> {
                 previewUri = null
                 answer = null
+                currentQuestion = ""
                 errorText = null
+                lastAskRequest = null
+                retryAllowed = true
                 screen = Screen.Home
             }
             Screen.Admin -> {
@@ -790,14 +842,22 @@ private fun ScanAnswerApp() {
                             answer = null
                             currentQuestion = ""
                             errorText = null
+                            lastAskRequest = null
+                            retryAllowed = true
                             screen = Screen.Preview
                             sendCropped(croppedUri)
                         },
                         onRetake = {
                             answer = null
+                            lastAskRequest = null
+                            retryAllowed = true
                             screen = Screen.Camera
                         },
-                        onCancel = { screen = Screen.Home }
+                        onCancel = {
+                            lastAskRequest = null
+                            retryAllowed = true
+                            screen = Screen.Home
+                        }
                     )
                 }
             }
@@ -819,19 +879,16 @@ private fun ScanAnswerApp() {
                             isAdmin = current.isAdmin,
                             hasPreviousAnswer = previousQa != null,
                             onViewPrevious = { showPreviousAnswer = true },
-                            onRescan = {
-                                if (!sending) {
-                                    answer = null
-                                    currentQuestion = ""
-                                    openCamera()
-                                }
-                            },
+                            retryEnabled = retryAllowed && (current.isAdmin || current.quotaRemaining > 0),
+                            onRetry = { retryCurrentAsk() },
                             onCancel = {
                                 if (!sending) {
                                     previewUri = null
                                     answer = null
                                     currentQuestion = ""
                                     errorText = null
+                                    lastAskRequest = null
+                                    retryAllowed = true
                                     screen = Screen.Home
                                 }
                             },
@@ -847,6 +904,8 @@ private fun ScanAnswerApp() {
                                         }
                                         answer = null
                                         currentQuestion = ""
+                                        lastAskRequest = null
+                                        retryAllowed = true
                                         openCamera()
                                     } else {
                                         errorText = "سهمیه شما تمام شده است."
@@ -873,12 +932,14 @@ private fun ScanAnswerApp() {
                             errorText = null
                             screen = Screen.Home
                         },
-                        onSettingsChanged = { themeId, mode, waitSeconds ->
+                        onSettingsChanged = { themeId, mode, waitSeconds, maxKb, percent ->
                             session?.let { existing ->
                                 val updated = existing.copy(
                                     theme = sanitizeThemeId(themeId),
                                     inputMode = sanitizeInputMode(mode),
-                                    timeoutSeconds = sanitizeTimeoutSeconds(waitSeconds)
+                                    timeoutSeconds = sanitizeTimeoutSeconds(waitSeconds),
+                                    imageMaxKb = sanitizeImageMaxKb(maxKb),
+                                    imageCompressPercent = sanitizeImageCompressPercent(percent)
                                 )
                                 session = updated
                                 saveAuth(authToken, updated)
@@ -1885,7 +1946,8 @@ private fun PreviewScreen(
     isAdmin: Boolean,
     hasPreviousAnswer: Boolean,
     onViewPrevious: () -> Unit,
-    onRescan: () -> Unit,
+    retryEnabled: Boolean,
+    onRetry: () -> Unit,
     onCancel: () -> Unit,
     onNextQuestion: () -> Unit
 ) {
@@ -1925,13 +1987,15 @@ private fun PreviewScreen(
                 if (!showingAnswer) {
                     if (!sending) {
                         Column(modifier = Modifier.fillMaxWidth()) {
-                            ThemedPrimaryButton(
-                                theme = theme,
-                                text = "عکس دوباره",
-                                modifier = Modifier.fillMaxWidth(),
-                                icon = { Icon(Icons.Filled.Refresh, contentDescription = null, tint = theme.buttonTextColor) }
-                            ) { onRescan() }
-                            Spacer(Modifier.height(12.dp))
+                            if (retryEnabled) {
+                                ThemedPrimaryButton(
+                                    theme = theme,
+                                    text = "ارسال مجدد",
+                                    modifier = Modifier.fillMaxWidth(),
+                                    icon = { Icon(Icons.Filled.Refresh, contentDescription = null, tint = theme.buttonTextColor) }
+                                ) { onRetry() }
+                                Spacer(Modifier.height(12.dp))
+                            }
                             ThemedOutlinedButton(
                                 theme = theme,
                                 text = "انصراف",
